@@ -732,10 +732,10 @@ function ExpenseBreakdownChart({ byCategory, title = "Expense Breakdown by Categ
   const [selected,setSelected]=useState(null);
   const active=rows.find(row=>row.category===selected);
   const compactTotal = total >= 1000000000 ? `${(total / 1000000000).toFixed(2)}B` : total >= 1000000 ? `${(total / 1000000).toFixed(1)}M` : total >= 1000 ? `${(total / 1000).toFixed(1)}K` : String(total);
-  return <section style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
+  return <section className="expense-chart-panel" style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
     <style>{`
-      .expense-share-chart { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr)); align-items: center; gap: 24px; }
-      .expense-share-chart .share-overview { display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; }
+      .expense-share-chart { display: grid; grid-template-columns: minmax(0,1fr); align-items: center; gap: 24px; }
+      .expense-share-chart .share-overview { display: grid; justify-items: center; align-content: center; gap: 14px; min-width:0; }
       .expense-share-chart .share-list { min-width: 0; display: grid; gap: 12px; }
       .expense-share-chart .share-label { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; line-height: 1.5; }
       .expense-share-chart .share-name { display: flex; align-items: baseline; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
@@ -745,27 +745,27 @@ function ExpenseBreakdownChart({ byCategory, title = "Expense Breakdown by Categ
       .expense-share-chart .share-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
     `}</style>
     <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 6, letterSpacing: 0.7, textTransform: "none", fontWeight: 700 }}>{title}</h3>
-    <p style={{ color: "var(--muted)", fontSize: 11, marginBottom: 18 }}>Share of total expenses · 0–100% scale</p>
+    <p style={{ color: "var(--muted)", fontSize: 11, marginBottom: 18 }}>Share of recorded expense ledger rows · 0–100% scale. Includes any recorded cost mirrors or transfers; not a P&L total.</p>
     {!rows.length ? <p style={{ color: "var(--muted)", fontSize: 13 }}>No expenses for this period.</p> : <div className="expense-share-chart">
       <div className="share-overview">
         {valid && <svg role="img" aria-label={`Expense distribution, total ${fmt(total)}`} width="340" height="340" viewBox="0 0 200 200" style={{ maxWidth: "100%", flexShrink: 0 }}>
           <circle cx="100" cy="100" r="77" fill="none" stroke="var(--track)" strokeWidth="28" />
           {rows.filter((row) => row.pct > 0).map((row) => <circle key={row.category} cx="100" cy="100" r="77" fill="none" stroke={row.color} strokeWidth={active?.category===row.category?33:28} opacity={!active||active.category===row.category?1:.25} pathLength="100" strokeDasharray={`${row.pct} ${Math.max(0, 100 - row.pct)}`} strokeDashoffset={-row.offset} transform="rotate(-90 100 100)"><title>{row.category}: {fmt(row.amount)} ({row.pct.toFixed(1)}%)</title></circle>)}
-          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="var(--muted)" fontFamily="Source Sans 3">Total Expenses</text>
-          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="var(--gold-text)" fontWeight="700" fontFamily="Source Sans 3">{active ? active.pct.toFixed(1)+"%" : compactTotal}</text>
+          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="var(--muted)" fontFamily="Source Sans 3">{active ? "Category Share" : "Total Expenses"}</text>
+          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="var(--ink)" fontWeight="600" fontFamily="Newsreader, Georgia, serif">{active ? active.pct.toFixed(1)+"%" : compactTotal}</text>
         </svg>}
-        <div style={{ minWidth: 0, flex: "0 1 150px", overflowWrap: "anywhere" }}>
-          <div style={{ fontSize: 11, color: "var(--muted)" }}>Total expenses</div>
+        <div style={{ minWidth: 0, width:"100%", maxWidth:340, overflowWrap: "anywhere" }}>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>Total Expenses</div>
           <div style={{ fontSize: 15, fontWeight: 700, color: "var(--ink)", margin: "3px 0 12px" }}>{fmt(total)}</div>
           {valid && <div style={{fontSize:12,marginBottom:10}}>Top 3: {rows.slice(0,3).reduce((n,r)=>n+r.pct,0).toFixed(1)}% of total</div>}
           {active && <div>{active.category}: {fmt(active.amount)}</div>}
-          {valid && largest && <><div style={{ fontSize: 11, color: "var(--muted)" }}>Largest category</div><div style={{ fontSize: 24, fontWeight: 700, color: largest.color, lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "var(--ink)" }}>{largest.category}</div></>}
+          {valid && largest && <><div style={{ fontSize: 11, color: "var(--muted)" }}>Largest Category</div><div style={{ fontSize: 24, fontWeight: 700, color: "var(--gold-text)", lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "var(--ink)" }}>{largest.category}</div></>}
         </div>
       </div>
       <div className="share-list">
         {!valid && <p style={{ fontSize: 12, color: "var(--muted)" }}>Percentage chart unavailable for non-positive totals or negative categories.</p>}
         {valid && <div className="share-axis">{[0,25,50,75,100].map((tick) => <span key={tick}>{tick}%</span>)}</div>}
-        {rows.map((row) => <div key={row.category} role="button" tabIndex={0} aria-pressed={active?.category===row.category} onClick={()=>setSelected(v=>v===row.category?null:row.category)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(v=>v===row.category?null:row.category);}}} style={{cursor:"pointer",padding:"4px 0"}}>
+        {rows.map((row) => <div key={row.category} role="button" tabIndex={0} aria-pressed={active?.category===row.category} onClick={()=>setSelected(v=>v===row.category?null:row.category)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(v=>v===row.category?null:row.category);}}} style={{cursor:"pointer",padding:"5px 4px",borderRadius:4,background:active?.category===row.category?"var(--raised)":"transparent"}}>
           <div className="share-label">
             <span className="share-name"><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: 2, background: row.color, flexShrink: 0 }} /><span style={{ color: "var(--ink)" }}>{row.category}</span></span>
             <span className="share-values"><strong style={{ color: "var(--ink)", fontWeight: 600 }}>{fmt(row.amount)}</strong>{valid && <span style={{ color: "var(--muted)", minWidth: 42, textAlign: "right" }}>{row.pct.toFixed(1)}%</span>}</span>
@@ -1146,7 +1146,6 @@ function KinKinApp({ session, onSignOut, member }) {
   return (
     <div style={{ fontFamily: "'Source Sans 3', system-ui, sans-serif", background: "var(--page)", minHeight: "100vh", color: "var(--ink)", width: "100%", overflowX: "hidden" }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800&family=Inter:wght@400;500;600&display=swap');
         * { box-sizing: border-box; margin: 0; padding: 0; }
         html, body { background: var(--page); color: var(--ink); overflow-x: hidden; width: 100%; }
         #root { width: 100%; }
@@ -1169,10 +1168,10 @@ function KinKinApp({ session, onSignOut, member }) {
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <img src="/logo-light.png" alt="KinKin Logo" style={{ height: 40, width: 40, objectFit: "contain" }} />
           {isMobile ? (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--ink)", fontWeight: 800, letterSpacing: 0.5 }}>Kin Kin Trukindo</div>
+            <div style={{ fontFamily: "Montserrat, sans-serif", fontSize: 14, color: "var(--ink)", fontWeight: 800, letterSpacing: 0.5 }}>KIN KIN TRUKINDO</div>
           ) : (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", color: "var(--ink)", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
-              <div style={{ fontSize: 14 }}>Kin Kin Trukindo, Ltd.</div>
+            <div style={{ fontFamily: "Montserrat, sans-serif", color: "var(--ink)", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
+              <div style={{ fontSize: 14 }}>KIN KIN TRUKINDO</div>
               <div style={{ fontSize: 9, color: "var(--gold)", letterSpacing: 1.5, fontFamily: "'Source Sans 3', sans-serif", fontWeight: 500, marginTop: 2 }}>FREIGHT & LOGISTICS</div>
             </div>
           )}
@@ -1289,7 +1288,7 @@ function KinKinApp({ session, onSignOut, member }) {
               .import-dialog .imp-label textarea { min-height: 74px; resize: vertical; }
               .import-dialog .imp-check { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
               .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--gold); }
-              .import-dialog .imp-button { border: 1px solid #ffffff28; background: transparent; color: var(--ink); padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
+              .import-dialog .imp-button { border: 1px solid var(--rule); background: transparent; color: var(--ink); padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
               .import-dialog .imp-primary { background: var(--gold); color: var(--page); border-color: var(--gold); }
               .import-dialog .imp-button:disabled { opacity: .45; cursor: not-allowed; }
               .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 2px; }
@@ -1299,7 +1298,7 @@ function KinKinApp({ session, onSignOut, member }) {
               @media(max-width: 480px) { .import-dialog .imp-header,.import-dialog .imp-body,.import-dialog .imp-footer { padding: 14px; } .import-dialog .imp-metric { padding: 8px; } .import-dialog .imp-metric strong { font-size: 20px; } .import-dialog .imp-footer .imp-primary { flex: 1 1 100%; } }
             `}</style>
             <header className="imp-header">
-              <div className="imp-row"><h2 id="import-title">Import spreadsheet</h2><button type="button" className="imp-button" aria-label="Close import" disabled={importing} onClick={() => setUploadModal(null)}>✕</button></div>
+              <div className="imp-row"><h2 id="import-title">Import Spreadsheet</h2><button type="button" className="imp-button" aria-label="Close import" disabled={importing} onClick={() => setUploadModal(null)}>✕</button></div>
               <div className="imp-muted" style={{ overflowWrap: "anywhere", marginTop: 5 }}>{uploadModal.fileName}{preview ? ` · ${uploadModal.monthYear}` : ""}</div>
               <div className="imp-steps"><span>{preview ? "✓ Upload" : <strong>1. Upload</strong>}</span><span>{preview ? <strong>2. Review changes</strong> : "2. Review changes"}</span><span>3. Save</span></div>
             </header>
@@ -1354,7 +1353,7 @@ function KinKinApp({ session, onSignOut, member }) {
       {confirmModal && (
         <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
           <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--negative)", fontWeight: 700, marginBottom: 12 }}>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--negative)", fontWeight: 700, marginBottom: 12 }}>
               {confirmModal.title}
             </h3>
             <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 14, lineHeight: 1.5 }}>
@@ -1374,7 +1373,7 @@ function KinKinApp({ session, onSignOut, member }) {
               <button onClick={() => setConfirmModal(null)} style={{ background: "transparent", color: "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 Cancel
               </button>
-              <button onClick={confirmModal.onConfirm} style={{ background: "var(--negative)", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+              <button onClick={confirmModal.onConfirm} style={{ background: "var(--negative)", color: "var(--on-solid)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                 Yes, Delete
               </button>
             </div>
@@ -1387,7 +1386,7 @@ function KinKinApp({ session, onSignOut, member }) {
       {deleteGuard && (
         <div style={{ position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.8)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
           <div style={{ background:"var(--panel)",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
-            <h3 style={{ fontFamily:"'Montserrat',sans-serif",fontSize:16,color:"var(--negative)",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
+            <h3 style={{ fontFamily:"'Newsreader',Georgia,serif",fontSize:16,color:"var(--negative)",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
             <p style={{ fontSize:13,color:"var(--muted)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
             <p style={{ fontSize:12,color:"var(--faint)",marginBottom:8 }}>Type DELETE to proceed:</p>
             <input
@@ -1413,7 +1412,7 @@ function KinKinApp({ session, onSignOut, member }) {
       )}
 
       <div className="workspace" style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
-        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign out</button><CustomerWebsiteLink /></div>
+        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign Out</button><CustomerWebsiteLink /></div>
         {tab === "dashboard" && <Dashboard trips={trips} expenses={expenses} kas={kas} trucks={trucks} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} grossProfit={grossProfit} netProfit={netProfit} kasBalance={kasBalance} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalAssetsValue={totalAssetsValue} loans={loans} loanPayments={loanPayments} assets={assets} loanMonthOverrides={loanMonthOverrides} setLoanMonthOverrides={setLoanMonthOverrides} globalFileRef={globalFileRef} importing={importing} />}
         {tab === "trips" && <Trips trips={trips} setTrips={setTrips} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
         {tab === "expenses" && <Expenses expenses={expenses} setExpenses={setExpenses} trucks={trucks} pettyHolders={pettyHolders} setPettyTopups={setPettyTopups} pettyTopups={pettyTopups} setKas={setKas} kas={kas} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
@@ -1449,7 +1448,7 @@ function KinKinApp({ session, onSignOut, member }) {
           {fabOpen && fabMode && (
             <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
               <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
-                <span style={{ fontFamily:"'Montserrat',sans-serif", fontSize:13, fontWeight:700, color:"var(--ink)" }}>
+                <span style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:13, fontWeight:700, color:"var(--ink)" }}>
                   {fabMode==="cash-in"?"Cash In":fabMode==="cash-out"?"Cash Out":fabMode==="expense"?"Expense":"New Trip"}
                 </span>
                 <button onClick={() => setFabMode(null)} style={{ background:"transparent", border:"none", color:"var(--muted)", cursor:"pointer", fontSize:16 }}>×</button>
@@ -1514,6 +1513,7 @@ function KinKinApp({ session, onSignOut, member }) {
 // counted in earlier months even if startDate was set incorrectly).
 function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverrides, setLoanMonthOverrides }) {
   const [editingMonth, setEditingMonth] = useState(null);
+  const [showMonthly,setShowMonthly]=useState(false);
 
   const monthKey = (dateStr) => (dateStr || "").slice(0, 7);
   const monthLabel = (key) => {
@@ -1583,10 +1583,15 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
         Operational Performance
       </h3>
       <p style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>Scheduled installments, not verified debt balances. Fleet surplus and coverage exclude overhead and are not accounting profit or formal DSCR. Monthly overrides remain available.</p>
+      {monthlyRows.length > 0 && <>
+        <div className="operational-summary"><div><span className="editorial-caption">{monthlyRows[0].label} · Fleet Surplus After Debt Service</span><div className="editorial-number" style={{color:monthlyRows[0].operationalProfit>=0?"var(--positive)":"var(--negative)"}}>{fmt(monthlyRows[0].operationalProfit)}</div></div><div><span className="editorial-caption">Fleet Coverage Proxy</span><div className="editorial-number">{monthlyRows[0].dscr===null?"N/A":monthlyRows[0].dscr.toFixed(2)+"×"}</div></div></div>
+        <div style={{width:"100%",height:245,margin:"16px 0"}}><ResponsiveContainer width="100%" height="100%"><BarChart data={[...monthlyRows].reverse().map(r=>({...r,positive:r.operationalProfit>=0?r.operationalProfit:0,negative:r.operationalProfit<0?r.operationalProfit:0}))} margin={{top:8,right:12,bottom:8,left:0}}><CartesianGrid stroke="var(--rule)" strokeDasharray="3 3"/><XAxis dataKey="key" tick={{fill:"var(--muted)",fontSize:11}}/><YAxis tick={{fill:"var(--muted)",fontSize:11}} tickFormatter={v=>(v/1000000).toFixed(1)+"M"}/><ReferenceLine y={0} stroke="var(--muted)"/><Tooltip content={({active,payload})=>active&&payload?.length?<div className="editorial-tooltip"><strong>{payload[0].payload.label}</strong><div>{fmt(payload[0].payload.operationalProfit)}</div></div>:null}/><Bar dataKey="positive" stackId="surplus" fill="var(--positive)" radius={[3,3,0,0]}/><Bar dataKey="negative" stackId="surplus" fill="var(--negative)" radius={[0,0,3,3]}/></BarChart></ResponsiveContainer></div>
+        <button type="button" className="editorial-button" aria-expanded={showMonthly} onClick={()=>{setShowMonthly(v=>!v);setEditingMonth(null);}}>{showMonthly?"Hide":"View"} Monthly Financial Details ({monthlyRows.length} Months)</button>
+      </>}
       {monthlyRows.length === 0 ? (
         <div style={{ fontSize: 12, color: "var(--muted)" }}>No trips or expenses recorded yet.</div>
-      ) : (
-        <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse", minWidth: 760 }}>
+      ) : showMonthly ? (
+        <div style={{overflowX:"auto",paddingTop:12,paddingBottom:editingMonth?220:0}}><table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse", minWidth: 760 }}>
           <thead>
             <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               <th style={{ textAlign: "left", padding: "6px 10px 6px 0", fontSize: 11, letterSpacing: 0.5 }}>Month</th>
@@ -1668,8 +1673,8 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
               );
             })}
           </tbody>
-        </table>
-      )}
+        </table></div>
+      ) : null}
     </div>
   );
 }
@@ -1704,7 +1709,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Business Overview</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Business Overview</h2>
         <button
           onClick={() => globalFileRef.current.click()}
           style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 22px", borderRadius: 6, fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 8px rgba(200,168,107,0.25)", cursor: "pointer" }}
@@ -1717,8 +1722,8 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       {/* Welcome empty-state */}
       {trips.length === 0 && expenses.length === 0 && (
         <div style={{ background: "linear-gradient(135deg, #A3915915, #F0F0EE)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 10, padding: 28, marginBottom: 24, textAlign: "center" }}>
-          <div style={{ fontSize: 36, marginBottom: 10, color: "var(--gold)", fontFamily: "'Montserrat', sans-serif", fontWeight: 800 }}>KK</div>
-          <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
+          <div style={{ fontSize: 36, marginBottom: 10, color: "var(--gold)", fontFamily: "'Newsreader', Georgia, serif", fontWeight: 800 }}>KK</div>
+          <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
           <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 18, maxWidth: 520, margin: "0 auto 18px" }}>
             Upload your employee&apos;s monthly Excel report to instantly populate trips, or add entries manually from the tabs above.
           </div>
@@ -1731,8 +1736,9 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
         </div>
       )}
 
+      <p className="editorial-caption">Financial and operational performance · recorded management figures, not statutory profit.</p>
       {/* KPI Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16, marginBottom: 28 }}>
+      <div className="editorial-kpis dashboard-kpis">
         {[
           {
             label: "Total Revenue (Invoiced)", value: fmt(totalRevenue), color: "var(--blue)", icon: "▲",
@@ -1794,9 +1800,12 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
               ];
             })(),
           },
-        ].map((k) => (
+        ].sort((a,b)=>["Total Revenue (Invoiced)","Recorded Profit","Trip Gross Profit","Cash Balance","Truck Ops Expenses","Overhead Expenses"].indexOf(a.label)-["Total Revenue (Invoiced)","Recorded Profit","Trip Gross Profit","Cash Balance","Truck Ops Expenses","Overhead Expenses"].indexOf(b.label)).map((k) => (
           <div
             key={k.label}
+            className="editorial-kpi dashboard-kpi"
+            role="button" tabIndex={0} aria-expanded={kpiPopup===k.label}
+            onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==="Enter"||e.key===" ")){e.preventDefault();setKpiPopup(v=>v===k.label?null:k.label);}}}
             onClick={(e) => { e.stopPropagation(); setKpiPopup(kpiPopup === k.label ? null : k.label); }}
             style={{ background: "var(--panel)", border: `1px solid ${kpiPopup === k.label ? "color-mix(in srgb, " + k.color + " 53%, transparent)" : "rgba(var(--ink-rgb),0.08)"}`, borderRadius: 8, padding: "18px 20px", cursor: "pointer", transition: "border-color .15s", position: "relative", borderTop: `2px solid ${k.color}` }}
             title="Click to see breakdown"
@@ -1805,14 +1814,14 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
               <div style={{ fontSize: 20 }}>{k.icon}</div>
               <div style={{ fontSize: 10, color: kpiPopup === k.label ? k.color : "var(--muted)" }}>{kpiPopup === k.label ? "▲" : "▼"}</div>
             </div>
-            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4, marginTop: 6, textTransform: "none", letterSpacing: 1 }}>{k.label}</div>
-            <div style={{ fontSize: 18, fontWeight: 500, color: k.color }}>{k.value}</div>
+            <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 4, marginTop: 6, textTransform: "none" }}>{k.label}</div>
+            <div className="editorial-number" style={{color:k.color}}>{k.value}</div>
 
             {/* Breakdown popup */}
             {kpiPopup === k.label && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 280, boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
+                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 0, width: "min(360px, 85vw)", boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                   <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
@@ -1847,7 +1856,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       />
 
       {/* Truck Performance Table */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr)", gap: 20 }}>
         <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
           <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Truck Performance</h3>
           <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
@@ -1923,6 +1932,35 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 }
 
 // ── TRIPS ─────────────────────────────────────────────────────────────────────
+function tripWorkspaceRows(trips, search, truck, sortKey, descending) {
+  const query = search.trim().toLowerCase();
+  const numeric = ["sangu","lainAmt","total","jual","profit"].includes(sortKey);
+  return trips.filter(t => (!truck || t.nopol === truck) && [t.date,t.invNo,t.destination,t.nopol,t.contNo,t.lainLabel].join(" ").toLowerCase().includes(query)).sort((a,b) => {
+    const cmp = numeric ? Number(a[sortKey] || 0)-Number(b[sortKey] || 0) : String(a[sortKey] || "").localeCompare(String(b[sortKey] || ""));
+    return (descending ? -cmp : cmp) || String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+function tripWorkspacePage(rows, page, pageSize) {
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.max(1, Math.min(page,pages));
+  return { pages, current, rows: rows.slice((current-1)*pageSize,current*pageSize) };
+}
+function revenueComposition(revenue, tripCosts, truckOps, overhead, recordedProfit) {
+  const rows = [["Direct Trip Costs",tripCosts,"var(--blue)"],["Truck Operating Expenses",truckOps,"var(--gold)"],["Overhead Expenses",overhead,"var(--muted)"],["Recorded Profit",recordedProfit,"var(--positive)"]];
+  const valid = revenue > 0 && rows.every(([,n]) => Number.isFinite(n) && n >= 0) && Math.abs(rows.reduce((n,r)=>n+r[1],0)-revenue) < 0.01;
+  return {valid,rows:rows.map(([label,amount,color])=>({label,amount,color,pct:revenue>0?amount/revenue*100:null}))};
+}
+function EditorialKpis({items}) {
+  return <div className="editorial-kpis">{items.map(([label,value,color])=><div className="editorial-kpi" key={label}><div className="editorial-caption">{label}</div><div className="editorial-number" style={{color:color || "var(--ink)"}}>{value}</div></div>)}</div>;
+}
+function RevenueComposition({revenue,tripCosts,truckOps,overhead,recordedProfit}) {
+  const {valid,rows}=revenueComposition(revenue,tripCosts,truckOps,overhead,recordedProfit);
+  return <section className="editorial-section"><h3>Where Revenue Goes</h3><p className="editorial-caption">Selected period · recorded management figures</p>
+    {valid ? <div className="revenue-composition" role="img" aria-label="Share of invoiced revenue">{rows.filter(r=>r.pct>0).map(r=><div key={r.label} style={{width:r.pct+"%",background:r.color}} title={r.label+": "+r.pct.toFixed(1)+"%"} />)}</div> : <p className="editorial-caption">A proportional chart is unavailable for losses, negative costs or zero revenue. The amounts remain visible below.</p>}
+    <div className="revenue-legend">{rows.map(r=><div className="editorial-line" key={r.label}><span><i style={{background:r.color}} />{r.label}</span><strong>{fmt(r.amount)}</strong><span className="editorial-caption">{r.pct===null?"—":r.pct.toFixed(1)+"%"}</span></div>)}</div>
+  </section>;
+}
+
 function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   const [form, setForm] = useState({ date: today(), invNo: "", destination: "", nopol: localStorage.getItem("kkLastPlate")||"", contNo: "", sangu: "", lainLabel: "", lainAmt: "", jual: "" });
   const [editingId, setEditingId] = useState(null);
@@ -1952,6 +1990,8 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   };
 
   const selectPeriod = (period) => {
+    if (editingId) return;
+    setPage(1);
     setFilterPeriod(period);
     if (period !== 'custom') {
       const bounds = getPeriodBounds(period);
@@ -1964,7 +2004,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   const effectiveTo   = filterPeriod === 'all' ? '' : filterPeriod === 'custom' ? dateTo   : getPeriodBounds(filterPeriod).to;
 
   const inDateRange = (dateStr) => {
-    if (!dateStr) return true;
+    if (!dateStr) return !effectiveFrom && !effectiveTo;
     if (effectiveFrom && dateStr < effectiveFrom) return false;
     if (effectiveTo   && dateStr > effectiveTo)   return false;
     return true;
@@ -1973,6 +2013,16 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   const periodLabel = filterPeriod === 'all' ? 'All time' : filterPeriod === 'custom' ? `${effectiveFrom || 'earliest'} → ${effectiveTo || 'today'}` : filterPeriod.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
   const dateFiltered = trips.filter((t) => inDateRange(t.date));
+  const [search,setSearch]=useState("");
+  const [truckFilter,setTruckFilter]=useState("");
+  const [sortKey,setSortKey]=useState("date");
+  const [descending,setDescending]=useState(true);
+  const [page,setPage]=useState(1);
+  const [pageSize,setPageSize]=useState(25);
+  const filteredTrips=tripWorkspaceRows(dateFiltered,search,truckFilter,sortKey,descending);
+  const {pages:pageCount,current:currentPage,rows:visibleTrips}=tripWorkspacePage(filteredTrips,page,pageSize);
+  const changeSort=key=>{setSortKey(key);setDescending(key==="date");setPage(1);};
+  const resetPage=()=>setPage(1);
 
   const total = (Number(form.sangu) || 0) + (Number(form.lainAmt) || 0);
   const profit = (Number(form.jual) || 0) - total;
@@ -2039,12 +2089,14 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Trips</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Trips</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Trip"}
         </button>
       </div>
 
+      <p className="editorial-caption">Container deliveries, invoiced revenue and trip profitability.</p>
+      <EditorialKpis items={[["Total Trips",dateFiltered.length],["Invoiced Revenue",fmt(dateFiltered.reduce((n,t)=>n+Number(t.jual||0),0)),"var(--blue)"],["Trip Gross Profit",fmt(dateFiltered.reduce((n,t)=>n+Number(t.profit||0),0)),"var(--positive)"]]} />
       {/* Period Filter */}
       <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
@@ -2059,7 +2111,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
             { key: "this-quarter", label: "This Quarter" },
             { key: "custom",       label: "Custom" },
           ].map((p) => (
-            <button key={p.key} onClick={() => selectPeriod(p.key)} style={{
+            <button key={p.key} disabled={!!editingId} onClick={() => selectPeriod(p.key)} style={{
               background: filterPeriod === p.key ? "var(--gold)" : "var(--raised)",
               color: filterPeriod === p.key ? "var(--panel)" : "var(--muted)",
               border: `1px solid ${filterPeriod === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
@@ -2070,9 +2122,9 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
           ))}
           {filterPeriod === 'custom' && (
             <>
-              <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
+              <input type="date" value={dateFrom} disabled={!!editingId} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); resetPage(); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
               <span style={{ color: "var(--muted)" }}>→</span>
-              <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
+              <input type="date" value={dateTo} disabled={!!editingId} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); resetPage(); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
         </div>
@@ -2102,16 +2154,22 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
       </div>
       )}
 
+      <div className="editorial-toolbar">
+        <input aria-label="Search Trips" placeholder="Search container, invoice, destination…" disabled={!!editingId} value={search} onChange={e=>{setSearch(e.target.value);resetPage();}} style={{flex:"1 1 240px"}} />
+        <select aria-label="Filter by Truck" disabled={!!editingId} value={truckFilter} onChange={e=>{setTruckFilter(e.target.value);resetPage();}}><option value="">All Trucks</option>{[...new Set(trips.map(t=>t.nopol).filter(Boolean))].sort().map(p=><option key={p} value={p}>{p}</option>)}</select>
+        <select aria-label="Sort Trips" disabled={!!editingId} value={sortKey} onChange={e=>changeSort(e.target.value)}>{[["date","Date"],["invNo","Invoice"],["destination","Destination"],["nopol","Truck"],["contNo","Container"],["sangu","Driver Allowance"],["lainAmt","Miscellaneous"],["total","Cost"],["jual","Invoiced"],["profit","Profit"]].map(([key,label])=><option key={key} value={key}>{label}</option>)}</select>
+        <button className="editorial-button" disabled={!!editingId} onClick={()=>{setDescending(v=>!v);resetPage();}}>{descending?"Descending ↓":"Ascending ↑"}</button>
+      </div>
       {/* Trips Table */}
       <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center" }}>
           <div>
-            <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>All Trips ({dateFiltered.length})</h3>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>Trip Records ({filteredTrips.length})</h3>
             <div style={{ fontSize: 10, color: "var(--faint)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
           </div>
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>Total Profit: <span style={{ color: "var(--positive)" }}>{fmt(dateFiltered.reduce((s, t) => s + t.profit, 0))}</span></span>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Total Profit: <span style={{ color: "var(--positive)" }}>{fmt(filteredTrips.reduce((s, t) => s + t.profit, 0))}</span></span>
         </div>
-        <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 800 }}>
+        <div className={"trip-table-wrap"+(editingId?" editing":"")}><table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 800 }}>
           <thead>
             <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "INV NO", "DESTINATION", "PLATE", "CONTAINER", "DRIVER ALLOW.", "MISC", "TOTAL", "INVOICED", "PROFIT", ""].map((h) => (
@@ -2120,7 +2178,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
             </tr>
           </thead>
           <tbody>
-            {[...dateFiltered].sort((a, b) => a.date.localeCompare(b.date)).map((t) => {
+            {visibleTrips.map((t) => {
               const isEditing = editingId === t.id;
               if (isEditing) {
                 const editTotal = (Number(editForm.sangu) || 0) + (Number(editForm.lainAmt) || 0);
@@ -2142,7 +2200,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.jual} onChange={(e) => setEditForm({ ...editForm, jual: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 6px", textAlign: "right", color: editProfit >= 0 ? "var(--positive)" : "var(--negative)", fontSize: 11 }}>{fmt(editProfit)}</td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(t.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={() => saveEdit(t.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
                       <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
@@ -2157,7 +2215,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
                   <td style={{ padding: "8px 8px", color: "var(--muted)", fontSize: 11 }}>{t.contNo}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.sangu)}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>
-                    {t.lainLabel && <span style={{ color: "var(--muted)", marginRight: 4, fontSize: 10 }}>{t.lainLabel}:</span>}
+                    {t.lainLabel && <details className="trip-misc"><summary>Details</summary>{t.lainLabel}</details>}
                     {fmt(t.lainAmt)}
                   </td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.total)}</td>
@@ -2171,7 +2229,10 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
               );
             })}
           </tbody>
-        </table>
+        </table></div>
+        {!editingId && <div className="trip-mobile">{visibleTrips.map(t=><article key={t.id} className="editorial-kpi"><strong>{t.destination}</strong><div className="editorial-caption">{t.date} · {t.invNo || "No Invoice"} · {t.nopol}</div><div>{t.contNo || "No Container"}</div><div className="trip-card-fields">{[["Driver Allowance",t.sangu],["Miscellaneous",t.lainAmt],["Total Cost",t.total],["Invoiced",t.jual],["Profit",t.profit]].map(([label,amount])=><div key={label}><div className="editorial-caption">{label}</div><strong style={{color:label==="Profit"?(amount>=0?"var(--positive)":"var(--negative)"):"var(--ink)"}}>{fmt(amount)}</strong></div>)}</div>{t.lainLabel && <details><summary>Miscellaneous Details</summary>{t.lainLabel}</details>}<div className="editorial-toolbar"><button className="editorial-button" onClick={()=>startEdit(t)}>Edit</button><button className="editorial-button" onClick={()=>deleteTrip(t.id)}>Delete</button></div></article>)}</div>}
+        {!visibleTrips.length && <p className="editorial-caption" style={{padding:20}}>No matching trips.</p>}
+        <div className="editorial-toolbar" style={{justifyContent:"space-between"}}><span className="editorial-caption">{filteredTrips.length ? (currentPage-1)*pageSize+1 : 0}–{Math.min(currentPage*pageSize,filteredTrips.length)} of {filteredTrips.length}</span><div className="editorial-toolbar"><select aria-label="Trips per Page" disabled={!!editingId} value={pageSize} onChange={e=>{setPageSize(Number(e.target.value));resetPage();}}>{[25,50,100].map(n=><option key={n} value={n}>{n} / Page</option>)}</select><button className="editorial-button" disabled={currentPage<=1 || !!editingId} onClick={()=>setPage(currentPage-1)}>Previous</button><span>{currentPage} / {pageCount}</span><button className="editorial-button" disabled={currentPage>=pageCount || !!editingId} onClick={()=>setPage(currentPage+1)}>Next</button></div></div>
       </div>
     </div>
   );
@@ -2232,7 +2293,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   const effectiveTo   = filterPeriod === 'all' ? '' : filterPeriod === 'custom' ? dateTo   : getPeriodBounds(filterPeriod).to;
 
   const inDateRange = (dateStr) => {
-    if (!dateStr) return true;
+    if (!dateStr) return !effectiveFrom && !effectiveTo;
     if (effectiveFrom && dateStr < effectiveFrom) return false;
     if (effectiveTo   && dateStr > effectiveTo)   return false;
     return true;
@@ -2356,12 +2417,13 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Expenses</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Expenses</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Expense"}
         </button>
       </div>
 
+      <p className="editorial-caption">Recorded expense categories and payment activity. Expense ledger totals are not statutory profit and loss.</p>
       {/* Period Filter */}
       <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
@@ -2421,7 +2483,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
 
 
       {/* Shared proportional expense breakdown */}
-      {grandTotal > 0 && <ExpenseBreakdownChart byCategory={byCategory} marginBottom={20} />}
+      {Object.keys(byCategory).length > 0 && <ExpenseBreakdownChart byCategory={byCategory} marginBottom={20} />}
 
       {/* Add Expense Form — only when open */}
       {showAddForm && (
@@ -2557,7 +2619,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                     </td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.amount} onChange={(ev) => setEditForm({ ...editForm, amount: ev.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(e.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={() => saveEdit(e.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
                       <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
@@ -2697,8 +2759,8 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Cash Ledger</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Cash Ledger</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Entry"}
         </button>
       </div>
@@ -2707,15 +2769,15 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
       <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", background:"var(--panel)", borderRadius:8, border:"1px solid rgba(var(--ink-rgb),0.08)", overflow:"hidden", marginBottom: kasFilter !== 'all' ? 0 : 16 }}>
         <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
           <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash In (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--positive)" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--positive)" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
         <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
           <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash Out (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--negative)" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--negative)" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
         <div style={{ flex:1, padding:"14px 18px", background:"rgba(200,168,107,0.06)" }}>
           <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Balance</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--gold)" }}>{fmt(kasBalance)}</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--gold)" }}>{fmt(kasBalance)}</div>
         </div>
       </div>
       {kasFilter !== 'all' && (
@@ -2948,7 +3010,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
               ← Back
             </button>
           )}
-          <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>
+          <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>
             PETTY CASH {currentHolder ? `— ${currentHolder.name}` : ""}
           </h2>
         </div>
@@ -3036,7 +3098,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                     setExpenses(expenses.map((e) => e.holderId === "unassigned" ? { ...e, holderId: firstHolder.id } : e));
                     showToast(`All assigned to ${firstHolder.name}`);
                   }}
-                  style={{ marginTop: 10, background: "var(--orange)", color: "#fff", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  style={{ marginTop: 10, background: "var(--orange)", color: "var(--on-solid)", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
                 >
                   Assign all to {pettyHolders.filter((h) => h.active)[0]?.name}
                 </button>
@@ -3063,12 +3125,12 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                             <input value={editHolderForm.name} onChange={(e) => setEditHolderForm({ ...editHolderForm, name: e.target.value })} style={{ ...iStyle, fontSize: 14, fontWeight: 700, width: 140 }} />
                             <input value={editHolderForm.notes} onChange={(e) => setEditHolderForm({ ...editHolderForm, notes: e.target.value })} style={{ ...iStyle, flex: 1, minWidth: 120 }} placeholder="Notes" />
-                            <button onClick={saveEditHolder} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                            <button onClick={saveEditHolder} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
                             <button onClick={() => setEditHolderId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "4px 10px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>✕</button>
                           </div>
                         ) : (
                           <>
-                            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "var(--gold)", fontWeight: 700 }}>{h.name}</div>
+                            <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 16, color: "var(--gold)", fontWeight: 700 }}>{h.name}</div>
                             {h.notes && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{h.notes}</div>}
                           </>
                         )}
@@ -3238,7 +3300,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                           <td style={{ padding: "5px 6px" }}><input value={editTopupForm.note} onChange={(e) => setEditTopupForm({ ...editTopupForm, note: e.target.value })} style={iStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editTopupForm.amount} onChange={(e) => setEditTopupForm({ ...editTopupForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                           <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditTopup} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
+                            <button onClick={saveEditTopup} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
                             <button onClick={() => setEditTopupId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
@@ -3548,7 +3610,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Capital & Fleet</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Capital & Fleet</h2>
         {activeSection === "fleet" && (
           <button onClick={() => setAddingTruck(!addingTruck)} style={{ background: addingTruck ? "var(--faint)" : "var(--gold)", color: addingTruck ? "var(--muted)" : "var(--panel)", border: "none", padding: "9px 18px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
             {addingTruck ? "✕ Cancel" : "+ Add Truck"}
@@ -3647,7 +3709,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                         <td style={{ padding: "5px 6px" }}><input value={editCapForm.description} onChange={(e) => setEditCapForm({ ...editCapForm, description: e.target.value })} style={iStyle} /></td>
                         <td style={{ padding: "5px 6px" }}><input type="number" value={editCapForm.amount} onChange={(e) => setEditCapForm({ ...editCapForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                         <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                          <button onClick={saveEditCap} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                          <button onClick={saveEditCap} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
                           <button onClick={() => setEditCapId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>✕</button>
                         </td>
                       </tr>
@@ -3757,7 +3819,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
             {/* Truck Header */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 18 }}>
               <div>
-                <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
+                <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
                 <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>Lender: <span style={{ color: "var(--muted)" }}>{loan.lender || "—"}</span></div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -3797,7 +3859,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                  <button onClick={saveEditLoan} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
+                  <button onClick={saveEditLoan} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
                   <button onClick={cancelEditLoan} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "7px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>Cancel</button>
                 </div>
               </div>
@@ -3868,7 +3930,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                       <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Note</label>
                       <input placeholder="e.g. Installment #2" value={newPay.note} onChange={(e) => setNewPay({ ...newPay, note: e.target.value })} style={editInputStyle} />
                     </div>
-                    <button onClick={() => addPayment(loan.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
+                    <button onClick={() => addPayment(loan.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
                   </div>
                 </div>
               )}
@@ -3897,7 +3959,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                           <td style={{ padding: "5px 6px" }}><input value={editPayForm.note} onChange={(e) => setEditPayForm({ ...editPayForm, note: e.target.value })} style={editInputStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editPayForm.amount} onChange={(e) => setEditPayForm({ ...editPayForm, amount: e.target.value })} style={{ ...editInputStyle, textAlign: "right", width: 120 }} /></td>
                           <td style={{ padding: "5px 6px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditPay} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
+                            <button onClick={saveEditPay} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
                             <button onClick={cancelEditPay} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
@@ -4079,7 +4141,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       good: v => v >= 15,
       color: "var(--purple)",
       desc: "Recorded revenue less recorded trip, fleet and overhead costs",
-      formula: "Net Profit / Revenue",
+      formula: "Recorded Profit / Revenue",
     },
     {
       label: "Direct Trip Cost Ratio",
@@ -4142,7 +4204,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       good: v => v > 0,
       color: "var(--positive)",
       desc: "Recorded profit per trip",
-      formula: "Net Profit / # Trips",
+      formula: "Recorded Profit / # Trips",
     },
   ];
 
@@ -4184,43 +4246,22 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
               Business Metrics
             </h3>
-            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>Ratios for {periodLabel} · Formal balance-sheet ratios unavailable until reconciled</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>Ratios for {periodLabel} · Management reporting basis</div>
           </div>
         </div>
 
-        {/* Ratio Cards Grid */}
-        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(auto-fit, minmax(200px, 1fr))", gap: 12, marginBottom: 24 }}>
-          {RATIO_CARDS.map((m) => {
-            const val = m.value;
-            const isGood = val !== null && !isNaN(val) && m.good(val);
-            const na = val === null || !Number.isFinite(val);
-            const statusColor = na ? "var(--muted)" : isGood ? "var(--positive)" : "var(--negative)";
-            return (
-              <div key={m.label} style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${statusColor} 20%, transparent)`, borderRadius: 8, padding: 16, position: "relative" }}>
-                {m.cumulative && (
-                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "var(--muted)", background: "var(--raised)", padding: "1px 5px", borderRadius: 2 }}>Unverified</div>
-                )}
-                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 6, textTransform: "none", letterSpacing: 0.5 }}>{m.label}</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: statusColor, marginBottom: 4 }}>
-                  {na ? "—" : fmtVal(val, m.unit)}
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontSize: 10, color: "var(--muted)" }}>Management target: {m.ideal}</span>
-                  {!na && (
-                    <span style={{ fontSize: 10, background: "color-mix(in srgb, " + statusColor + " 13%, transparent)", color: statusColor, padding: "1px 6px", borderRadius: 3, fontWeight: 600 }}>
-                      {isGood ? "✓ Good" : "⚠ Review"}
-                    </span>
-                  )}
-                </div>
-                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>{m.desc}</div>
-                <div style={{ fontSize: 9, color: "var(--faint)", fontFamily: "monospace" }}>{m.formula}</div>
-              </div>
-            );
-          })}
-        </div>
+        <h3 style={{marginBottom:10}}>Profitability & Efficiency</h3>
+        <div className="ratio-grid">{RATIO_CARDS.filter(m=>!m.cumulative).map(m=>{
+          const na=m.value===null||!Number.isFinite(m.value);
+          const isPerTrip=m.unit==="Rp";
+          const good=!na&&m.good(m.value);
+          const color=na?"var(--muted)":isPerTrip?"var(--ink)":good?"var(--positive)":"var(--negative)";
+          return <article className="editorial-kpi" key={m.label}><div className="editorial-caption">{m.label}</div><div className="editorial-number" style={{color}}>{na?"N/A":fmtVal(m.value,m.unit)}</div><div className="editorial-caption">{m.desc}</div><details className="metric-definition"><summary>Definition & Target</summary><div>{m.formula}</div><div>Management target: {m.ideal}{!na&&!isPerTrip?(good?" · Meets target":" · Review"):""}</div></details></article>;
+        })}</div>
+        <section className="financial-health"><h3>Financial Health</h3><p className="editorial-caption">Formal leverage and liquidity ratios require a reconciled balance sheet, current liabilities and verified loan principal. These indicators are not estimated from incomplete records.</p>{RATIO_CARDS.filter(m=>m.cumulative).map(m=><div className="editorial-line" key={m.label}><span>{m.label}</span><span className="editorial-caption">{m.formula}</span><strong>Unavailable</strong></div>)}</section>
 
         {/* Trend Chart */}
         <div style={{ background: "var(--page)", borderRadius: 6, padding: 16 }}>
@@ -4348,7 +4389,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
                 <Bar dataKey="cogs"         name="Trip Costs"   fill="var(--negative)" radius={[3,3,0,0]} />
                 <Bar dataKey="truckOps"     name="Truck Ops"    fill="var(--orange)" radius={[3,3,0,0]} />
                 <Bar dataKey="overhead"     name="Overhead"     fill="var(--pink)" radius={[3,3,0,0]} />
-                <Bar dataKey="netProfit"    name="Net Profit"   fill="var(--purple)" radius={[3,3,0,0]} />
+                <Bar dataKey="netProfit"    name="Recorded Profit"   fill="var(--purple)" radius={[3,3,0,0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -4581,7 +4622,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   const ReportCard = ({ title, description, buildFn, downloadFn }) => (
     <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <div style={{ fontSize: 14, color: "var(--gold)", fontWeight: 700, fontFamily: "'Montserrat', sans-serif", marginBottom: 4 }}>{title}</div>
+        <div style={{ fontSize: 14, color: "var(--gold)", fontWeight: 700, fontFamily: "'Newsreader', Georgia, serif", marginBottom: 4 }}>{title}</div>
         <div style={{ fontSize: 11, color: "var(--muted)" }}>{description}</div>
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
@@ -4599,10 +4640,11 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   const ReportPreviewModal = () => {
     if (!reportPreview) return null;
     const { title, icon, color, rows, downloadFn } = reportPreview;
+    const columnCount = rows.reduce((max,row)=>Math.max(max,row.length),5);
 
     // Determine if a row is a header/total row (empty value or string value in col 2)
     const isSectionHeader = (row) => row.length >= 1 && (row[1] === "" || row[1] == null) && row[2] == null && row[0] && typeof row[0] === "string" && !row[0].startsWith(" ");
-    const isTotalRow = (row) => typeof row[0] === "string" && (row[0].toUpperCase().startsWith("TOTAL") || row[0].toUpperCase().startsWith("NET ") || row[0].toUpperCase().startsWith("GROSS ") || row[0].toUpperCase().startsWith("OPERATING "));
+    const isTotalRow = (row) => typeof row[0] === "string" && (row[0].startsWith("Recorded Profit") || row[0].startsWith("Fleet Operating Profit") || row[0].toUpperCase().startsWith("TOTAL") || row[0].toUpperCase().startsWith("NET ") || row[0].toUpperCase().startsWith("GROSS ") || row[0].toUpperCase().startsWith("OPERATING "));
     const isEmpty = (row) => row.every((c) => c === "" || c == null);
 
     return (
@@ -4612,7 +4654,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           {/* Modal header */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div>
-              <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{title}</div>
+              <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{title}</div>
               <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Period: {periodLabel}</div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -4630,7 +4672,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
               <tbody>
                 {rows.map((row, i) => {
-                  if (isEmpty(row)) return <tr key={i}><td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "5px 0" }}></td></tr>;
+                  if (isEmpty(row)) return <tr key={i}><td colSpan={columnCount} style={{ padding: "5px 0" }}></td></tr>;
 
                   const isHeader = isSectionHeader(row);
                   const isTotal = isTotalRow(row);
@@ -4639,20 +4681,20 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
                   if (isTitle) return (
                     <tr key={i}>
-                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "6px 8px 14px", fontFamily: "'Montserrat', sans-serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
+                      <td colSpan={columnCount} style={{ padding: "6px 8px 14px", fontFamily: "'Newsreader', Georgia, serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
                     </tr>
                   );
 
                   if (isHeader) return (
                     <tr key={i}>
-                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "14px 8px 4px", fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+                      <td colSpan={columnCount} style={{ padding: "14px 8px 4px", fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                         {row[0]}
                       </td>
                     </tr>
                   );
 
                   // Normal data row — up to 5 columns
-                  const cells = Array.from({ length: Math.max(5, ...rows.map(r => r.length)) }, (_, j) => row[j] ?? "");
+                  const cells = Array.from({ length: columnCount }, (_, j) => row[j] ?? "");
                   const hasAmount = cells.some((c, j) => j > 0 && typeof c === "number");
                   const lastNumIdx = cells.map((c) => typeof c === "number").lastIndexOf(true);
 
@@ -4676,7 +4718,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
                             fontWeight: isTotal ? 700 : 400,
                             fontSize: isTotal ? 13 : 12,
                             paddingLeft: isSubLabel && j === 0 ? 20 : undefined,
-                            fontFamily: isNum ? "'Inter', monospace" : "inherit",
+                            fontFamily: "inherit",
                           }}>
                             {isNum
                               ? cell < 0
@@ -4711,7 +4753,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       {/* Report Preview Modal */}
       <ReportPreviewModal />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Financial Reports</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Financial Reports</h2>
       </div>
 
       <p style={{ fontSize: 13, marginBottom: 16 }}>{managementNote} {unclassified.length > 0 && <strong>{unclassified.length} unclassified expense rows excluded from the management P&L.</strong>}</p>
@@ -4756,30 +4798,9 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
         </div>
       </div>
 
-      {/* KPI Summary for filtered period */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 24 }}>
-        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Revenue</div>
-          <div style={{ fontSize: 15, color: "var(--positive)" }}>{fmt(fTotalRevenue)}</div>
-        </div>
-        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Gross Profit</div>
-          <div style={{ fontSize: 15, color: "var(--blue)" }}>{fmt(fGrossProfit)}</div>
-        </div>
-        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Fleet Operating Profit</div>
-          <div style={{ fontSize: 15, color: "var(--blue)" }}>{fmt(operatingProfit)}</div>
-        </div>
-        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Recorded Profit</div>
-          <div style={{ fontSize: 15, color: fNetProfit >= 0 ? "var(--positive)" : "var(--negative)", fontWeight: 600 }}>{fmt(fNetProfit)}</div>
-        </div>
-        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Recorded Margin</div>
-          <div style={{ fontSize: 15, color: "var(--gold)" }}>{fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"}</div>
-        </div>
-      </div>
-
+      <h3>Financial Performance</h3>
+      <EditorialKpis items={[["Invoiced Revenue",fmt(fTotalRevenue),"var(--blue)"],["Trip Gross Profit",fmt(fGrossProfit),"var(--positive)"],["Fleet Operating Profit",fmt(operatingProfit),"var(--blue)"],["Recorded Profit",fmt(fNetProfit),fNetProfit>=0?"var(--positive)":"var(--negative)"],["Recorded Margin",fTotalRevenue>0?(fNetProfit/fTotalRevenue*100).toFixed(1)+"%":"N/A","var(--gold-text)"]]} />
+      <RevenueComposition revenue={fTotalRevenue} tripCosts={fTripCosts} truckOps={fTruckOpsExpenses} overhead={fOverheadExpenses} recordedProfit={fNetProfit} />
 
       {/* ── BUSINESS METRICS ────────────────────────────────────────────────── */}
       <BusinessMetrics
@@ -4807,7 +4828,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>Downloadable Reports</h3>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>Financial Statements & Logs</h3>
             <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Period reports use the selected dates; financial position uses the end date.</div>
           </div>
           <button onClick={downloadAll} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
@@ -4816,10 +4837,10 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
-          <ReportCard title="Profit & Loss" description="Management P&L; recorded revenue and costs, not statutory profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
+          <ReportCard title="Profit & Loss (Management)" description="Management P&L; recorded revenue and costs, not statutory profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
           <ReportCard title="Income Statement" description="Revenue detail from trips + summary income breakdown" buildFn={buildIncomeStatement} downloadFn={() => downloadSingle("Income_Statement", buildIncomeStatement, "Income Statement")} />
-          <ReportCard title="Cash Flow Statement" description="Actual main cash ledger movements; classification pending" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
-          <ReportCard title="Balance Sheet" description="Recorded position as of report end; reconciliation required" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
+          <ReportCard title="Cash Flow Statement (Provisional)" description="Actual main cash ledger movements; classification pending" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
+          <ReportCard title="Balance Sheet (Provisional)" description="Recorded position as of report end; reconciliation required" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
           <ReportCard title="Trip Log" description="Detailed trip-by-trip breakdown with all costs and invoice amounts" buildFn={buildTripLog} downloadFn={() => downloadSingle("Trip_Log", buildTripLog, "Trip Log")} />
           <ReportCard title="Expense Log" description="All truck & overhead expenses itemized by category" buildFn={buildExpenseLog} downloadFn={() => downloadSingle("Expense_Log", buildExpenseLog, "Expense Log")} />
         </div>
@@ -4828,7 +4849,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       {/* Visual P&L Preview */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
         <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
-          <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "var(--gold)", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>Profit & Loss Preview</h3>
+          <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 16, color: "var(--gold)", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>Profit & Loss Preview</h3>
           <Section title="Revenue" rows={[["Freight Revenue", fTotalRevenue]]} total={fTotalRevenue} totalLabel="GROSS REVENUE" />
           <Section title="Cost of Services" rows={[["Driver Allowances", fTrips.reduce((s, t) => s + t.sangu, 0)], ["Misc Trip Costs", fTrips.reduce((s, t) => s + t.lainAmt, 0)]]} total={fTripCosts} totalLabel="TOTAL COGS" color="var(--negative)" />
           <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "var(--blue)", borderTop: "2px solid rgba(var(--ink-rgb),0.12)", marginTop: 8 }}>
@@ -5064,7 +5085,7 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
       {/* Section C — Financial Audit */}
       <div style={card}>
         <h3 style={sectionTitle}>Financial Audit</h3>
-        <button onClick={runAudit} disabled={auditing} style={{ background: "var(--nav)", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
+        <button onClick={runAudit} disabled={auditing} style={{ background: "var(--nav)", color: "var(--ink)", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
           {auditing ? "Running..." : "Run Audit"}
         </button>
         {auditResults && (
@@ -5082,7 +5103,7 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
                 return (
                   <div key={i} style={{ border: `1px solid color-mix(in srgb, ${statusColor} 27%, transparent)`, borderRadius: 6, padding: "12px 16px", background: "color-mix(in srgb, " + statusColor + " 3%, transparent)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: detailArr ? 8 : 2 }}>
-                      <span style={{ background: statusColor, color: "#fff", fontSize: 10, fontWeight: 800, letterSpacing: 1, padding: "2px 8px", borderRadius: 3, minWidth: 36, textAlign: "center" }}>{statusLabel}</span>
+                      <span style={{ background: statusColor, color: "var(--on-solid)", fontSize: 10, fontWeight: 800, letterSpacing: 1, padding: "2px 8px", borderRadius: 3, minWidth: 36, textAlign: "center" }}>{statusLabel}</span>
                       <span style={{ fontSize: 13, color: "var(--ink)", fontWeight: 600 }}>{r.label}</span>
                     </div>
                     {detailArr ? (
@@ -5223,8 +5244,8 @@ function AuthPanel({ children }) {
     <section style={{ width: "100%", maxWidth: 420, boxSizing: "border-box", background: "var(--panel)", border: "1px solid color-mix(in srgb, var(--gold) 27%, transparent)", borderRadius: 16, padding: "clamp(20px, 5vw, 32px)", boxShadow: "0 16px 48px #0003" }}>
       <div style={{display:"flex",justifyContent:"flex-end",marginBottom:12}}><AppearanceControl /></div><header style={{ textAlign: "center", marginBottom: 26 }}>
         <img src="/logo-light.png" alt="Kin Kin Trukindo logo" style={{ display: "block", margin: "0 auto", width: 96, maxWidth: "100%", background: "white", padding: 8, borderRadius: 10, boxSizing: "border-box" }} />
-        <h1 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "var(--gold)" }}>KIN KIN TRUKINDO</h1>
-        <p style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 13, fontWeight: 500, margin: 0, color: "var(--muted)" }}>Admin Dashboard</p>
+        <h1 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "var(--gold)" }}>KIN KIN TRUKINDO</h1>
+        <p style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 13, fontWeight: 500, margin: 0, color: "var(--muted)" }}>Admin Dashboard</p>
       </header>{children}
       <div style={{ marginTop: 22, paddingTop: 18, borderTop: "1px solid var(--rule)", textAlign: "center" }}><CustomerWebsiteLink /></div>
     </section>
@@ -5307,8 +5328,8 @@ function EditorialAppearance({children}){
  useEffect(()=>{document.documentElement.dataset.kkTheme=theme;return()=>delete document.documentElement.dataset.kkTheme;},[theme]);
  return <AppearanceContext.Provider value={{mode,setMode}}><div className="kk-editorial" data-theme={theme}><style>{`
  @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&family=Newsreader:wght@400;500;600;700&family=Source+Sans+3:wght@400;500;600;700&display=swap');
- html[data-kk-theme],.kk-editorial{--page:#0c1420;--panel:#162030;--raised:#1e2d3e;--nav:#0d1e30;--input:#0f1c2a;--ink:#e2e8f0;--muted:#a6b4c6;--faint:#8998aa;--gold:#c8a86b;--gold-text:#e4c58a;--positive:#34d399;--negative:#f87171;--blue:#60a5fa;--purple:#a78bfa;--orange:#f59e0b;--pink:#ec4899;--on-accent:#0c1420;--rule:#ffffff20;--track:#ffffff12;--ink-rgb:255,255,255;--green-panel:#102a29;color-scheme:dark}
- html[data-kk-theme="light"],.kk-editorial[data-theme="light"]{--page:#f7f4ee;--panel:#fffdfa;--raised:#ede9df;--nav:#e9e5da;--input:#fffdfa;--ink:#1b3f60;--muted:#526575;--faint:#647481;--gold:#a39159;--gold-text:#756331;--positive:#4a643c;--negative:#a04b40;--blue:#1b3f60;--purple:#725b91;--orange:#94600e;--pink:#9e526b;--on-accent:#172d3c;--rule:#1b3f6028;--track:#1b3f6010;--ink-rgb:27,63,96;--green-panel:#edf1e8;color-scheme:light}
+ html[data-kk-theme],.kk-editorial{--page:#0c1420;--panel:#162030;--raised:#1e2d3e;--nav:#0d1e30;--input:#0f1c2a;--ink:#e2e8f0;--muted:#a6b4c6;--faint:#8998aa;--gold:#c8a86b;--gold-text:#e4c58a;--positive:#34d399;--negative:#f87171;--blue:#60a5fa;--purple:#a78bfa;--orange:#f59e0b;--pink:#ec4899;--on-accent:#0c1420;--on-solid:#0c1420;--rule:#ffffff20;--track:#ffffff12;--ink-rgb:255,255,255;--green-panel:#102a29;color-scheme:dark}
+ html[data-kk-theme="light"],.kk-editorial[data-theme="light"]{--page:#f7f4ee;--panel:#fffdfa;--raised:#ede9df;--nav:#e9e5da;--input:#fffdfa;--ink:#1b3f60;--muted:#526575;--faint:#647481;--gold:#a39159;--gold-text:#756331;--positive:#4a643c;--negative:#a04b40;--blue:#1b3f60;--purple:#725b91;--orange:#94600e;--pink:#9e526b;--on-accent:#172d3c;--on-solid:#fffdfa;--rule:#1b3f6028;--track:#1b3f6010;--ink-rgb:27,63,96;--green-panel:#edf1e8;color-scheme:light}
  html[data-kk-theme],html[data-kk-theme] body{background:var(--page)!important;color:var(--ink)!important;margin:0}
  .kk-editorial{min-height:100vh;background:var(--page);color:var(--ink);font:15px/1.45 "Source Sans 3",Arial,sans-serif;text-align:left;font-variant-numeric:tabular-nums}
  .kk-editorial *{box-sizing:border-box}
@@ -5333,6 +5354,37 @@ function EditorialAppearance({children}){
  .kk-editorial .editorial-toolbar input,.kk-editorial .editorial-toolbar select{width:auto;max-width:100%}
  .kk-editorial .editorial-button{padding:8px 14px;border:1px solid var(--rule);background:var(--raised);color:var(--ink);border-radius:5px}
  .kk-editorial .trip-mobile{display:none}
+ .kk-editorial{letter-spacing:0}
+ html[data-kk-theme] #root{background:var(--page);width:100%;max-width:none;border:0;text-align:left}
+ .kk-editorial .editorial-caption{font-size:13px;color:var(--muted);line-height:1.45}
+ .kk-editorial .editorial-section{padding:20px;background:var(--panel);border-top:1px solid var(--gold);margin:18px 0 24px;min-width:0}
+ .kk-editorial .editorial-section h3,.kk-editorial .financial-health h3{margin:0 0 6px}
+ .kk-editorial .editorial-kpi{border-radius:3px;min-width:0}
+ .kk-editorial .dashboard-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .kk-editorial .dashboard-kpi{border-radius:3px!important}
+ .kk-editorial .dashboard-kpi:nth-child(-n+2) .editorial-number{font-size:clamp(23px,2.6vw,34px)}
+ .kk-editorial .operational-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;padding:14px 0;border-bottom:1px solid var(--rule)}
+ .kk-editorial .editorial-tooltip{padding:10px 14px;background:var(--panel);color:var(--ink);border:1px solid var(--rule);border-radius:4px}
+ .kk-editorial .trip-table-wrap{overflow-x:auto}
+ .kk-editorial .trip-card-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
+ .kk-editorial .trip-misc{font-size:11px;color:var(--muted);max-width:160px;white-space:normal;margin-left:auto}
+ .kk-editorial .ratio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0 24px}
+ .kk-editorial .metric-definition{font-size:12px;color:var(--muted);margin-top:10px}
+ .kk-editorial summary{cursor:pointer}
+ .kk-editorial .financial-health{border-top:1px solid var(--gold);padding:16px 0;margin:16px 0}
+ .kk-editorial .editorial-line{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--rule);font-size:13px}
+ .kk-editorial .editorial-line strong{text-align:right;overflow-wrap:anywhere}
+ .kk-editorial .editorial-line i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:8px}
+ .kk-editorial .revenue-composition{height:26px;display:flex;overflow:hidden;border-radius:3px;margin:16px 0}
+ .kk-editorial .expense-chart-panel{container-type:inline-size}
+ .kk-editorial .expense-share-chart .share-overview svg{width:min(100%,340px);height:auto;aspect-ratio:1}
+ @container (min-width:740px){.kk-editorial .expense-share-chart{grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)!important}}
+ .kk-editorial .import-dialog h2{font-size:23px!important}
+ .kk-editorial .import-dialog h3{font-size:17px!important}
+ .kk-editorial .import-dialog h4{font-size:14px!important}
+ .kk-editorial .kinkin-auth h2{font-size:25px!important}
+ @media(max-width:767px){.kk-editorial .dashboard-kpis,.kk-editorial .ratio-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.kk-editorial .editorial-kpi{padding:12px}.kk-editorial .editorial-section{padding:14px}.kk-editorial .editorial-line{grid-template-columns:minmax(0,1fr) auto;gap:5px 8px}.kk-editorial .financial-health .editorial-line>span:nth-child(2){grid-row:2;grid-column:1/-1}.kk-editorial .revenue-legend .editorial-line>span:last-child{grid-column:2;text-align:right}.kk-editorial .dashboard-kpi .editorial-number{font-size:22px!important}}
+
  @media(max-width:767px){.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kk-editorial .trip-mobile{display:grid;gap:10px}.kk-editorial .trip-table-wrap:not(.editing){display:none}}
  `}</style>{children}</div></AppearanceContext.Provider>;
 }
@@ -5375,6 +5427,6 @@ function AuthenticatedApp() {
   if (!ready) return <AuthPanel><p>Checking session…</p></AuthPanel>;
   if (!session) return <LoginGate />;
   if (recovery) return <SetAccountPassword onComplete={() => { window.history.replaceState(null, "", window.location.pathname); setRecovery(false); }} onSignOut={signOut} />;
-  if (accessError || !member || member.user_id !== session.user.id) return <AuthPanel><p role="status">{accessError || "Checking dashboard access…"}</p><button style={authButton} onClick={signOut}>Sign out</button></AuthPanel>;
+  if (accessError || !member || member.user_id !== session.user.id) return <AuthPanel><p role="status">{accessError || "Checking dashboard access…"}</p><button style={authButton} onClick={signOut}>Sign Out</button></AuthPanel>;
   return <KinKinApp key={session.user.id} session={session} onSignOut={signOut} member={member} />;
 }
