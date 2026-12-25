@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, createContext, useContext } from "react";
 import * as XLSX from "xlsx";
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from "recharts";
 import { createClient } from "@supabase/supabase-js";
@@ -677,16 +677,16 @@ function createLedgerStorage(client) {
 // ── CATEGORY COLORS ────────────────────────────────────────────────────────────
 const CAT_COLOR = {
   // Truck / operational
-  Fuel: "#f59e0b",
-  Toll: "#60a5fa",
-  Repair: "#f87171",
+  Fuel: "var(--orange)",
+  Toll: "var(--blue)",
+  Repair: "var(--negative)",
   "Spare Parts": "#8b5cf6",
-  Garage: "#34d399",
+  Garage: "var(--positive)",
   // Overhead
-  Salary: "#ec4899",
+  Salary: "var(--pink)",
   "Office Rent": "#06b6d4",
   Utilities: "#14b8a6",
-  Admin: "#a78bfa",
+  Admin: "var(--purple)",
   Insurance: "#f43f5e",
   Marketing: "#fb923c",
   Other: "#6b7280",
@@ -694,7 +694,7 @@ const CAT_COLOR = {
 
 // Chart-only palette; transaction tags and accounting categories are unchanged.
 const EXPENSE_CHART_COLORS = {
-  Salary: "#c8a86b",
+  Salary: "var(--gold)",
   "Prepaid Spareparts - Non Operating": "#638ca8",
   Other: "#789783",
   Admin: "#a69acb",
@@ -729,42 +729,46 @@ function expenseChartShares(byCategory) {
 function ExpenseBreakdownChart({ byCategory, title = "Expense Breakdown by Category", marginBottom = 0 }) {
   const { total, rows, valid } = expenseChartShares(byCategory);
   const largest = rows[0];
+  const [selected,setSelected]=useState(null);
+  const active=rows.find(row=>row.category===selected);
   const compactTotal = total >= 1000000000 ? `${(total / 1000000000).toFixed(2)}B` : total >= 1000000 ? `${(total / 1000000).toFixed(1)}M` : total >= 1000 ? `${(total / 1000).toFixed(1)}K` : String(total);
-  return <section style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
+  return <section style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
     <style>{`
-      .expense-share-chart { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr)); align-items: start; gap: 22px; }
+      .expense-share-chart { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr)); align-items: center; gap: 24px; }
       .expense-share-chart .share-overview { display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; }
       .expense-share-chart .share-list { min-width: 0; display: grid; gap: 12px; }
       .expense-share-chart .share-label { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; line-height: 1.5; }
       .expense-share-chart .share-name { display: flex; align-items: baseline; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
       .expense-share-chart .share-values { display: flex; gap: 8px; align-items: baseline; margin-left: auto; font-variant-numeric: tabular-nums; }
-      .expense-share-chart .share-track { position: relative; height: 6px; border-radius: 4px; background: #ffffff10; overflow: hidden; }
-      .expense-share-chart .share-track::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), #ffffff24 calc(25% - 1px), #ffffff24 25%); }
-      .expense-share-chart .share-axis { display: flex; justify-content: space-between; color: #a6b4c6; font-size: 10px; font-variant-numeric: tabular-nums; }
+      .expense-share-chart .share-track { position: relative; height: 6px; border-radius: 4px; background: var(--track); overflow: hidden; }
+      .expense-share-chart .share-track::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), var(--rule) calc(25% - 1px), var(--rule) 25%); }
+      .expense-share-chart .share-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
     `}</style>
-    <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 6, letterSpacing: 0.7, textTransform: "uppercase", fontWeight: 700 }}>{title}</h3>
-    <p style={{ color: "#a6b4c6", fontSize: 11, marginBottom: 18 }}>Share of total expenses · 0–100% scale</p>
-    {!rows.length ? <p style={{ color: "#a6b4c6", fontSize: 13 }}>No expenses for this period.</p> : <div className="expense-share-chart">
+    <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 6, letterSpacing: 0.7, textTransform: "none", fontWeight: 700 }}>{title}</h3>
+    <p style={{ color: "var(--muted)", fontSize: 11, marginBottom: 18 }}>Share of total expenses · 0–100% scale</p>
+    {!rows.length ? <p style={{ color: "var(--muted)", fontSize: 13 }}>No expenses for this period.</p> : <div className="expense-share-chart">
       <div className="share-overview">
-        {valid && <svg role="img" aria-label={`Expense distribution, total ${fmt(total)}`} width="200" height="200" viewBox="0 0 200 200" style={{ maxWidth: "100%", flexShrink: 0 }}>
-          <circle cx="100" cy="100" r="77" fill="none" stroke="#ffffff10" strokeWidth="28" />
-          {rows.filter((row) => row.pct > 0).map((row) => <circle key={row.category} cx="100" cy="100" r="77" fill="none" stroke={row.color} strokeWidth="28" pathLength="100" strokeDasharray={`${row.pct} ${Math.max(0, 100 - row.pct)}`} strokeDashoffset={-row.offset} transform="rotate(-90 100 100)"><title>{row.category}: {fmt(row.amount)} ({row.pct.toFixed(1)}%)</title></circle>)}
-          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="#b5c2d3" fontFamily="Inter">TOTAL EXPENSES</text>
-          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="#e4c58a" fontWeight="700" fontFamily="Inter">{compactTotal}</text>
+        {valid && <svg role="img" aria-label={`Expense distribution, total ${fmt(total)}`} width="340" height="340" viewBox="0 0 200 200" style={{ maxWidth: "100%", flexShrink: 0 }}>
+          <circle cx="100" cy="100" r="77" fill="none" stroke="var(--track)" strokeWidth="28" />
+          {rows.filter((row) => row.pct > 0).map((row) => <circle key={row.category} cx="100" cy="100" r="77" fill="none" stroke={row.color} strokeWidth={active?.category===row.category?33:28} opacity={!active||active.category===row.category?1:.25} pathLength="100" strokeDasharray={`${row.pct} ${Math.max(0, 100 - row.pct)}`} strokeDashoffset={-row.offset} transform="rotate(-90 100 100)"><title>{row.category}: {fmt(row.amount)} ({row.pct.toFixed(1)}%)</title></circle>)}
+          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="var(--muted)" fontFamily="Source Sans 3">Total Expenses</text>
+          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="var(--gold-text)" fontWeight="700" fontFamily="Source Sans 3">{active ? active.pct.toFixed(1)+"%" : compactTotal}</text>
         </svg>}
         <div style={{ minWidth: 0, flex: "0 1 150px", overflowWrap: "anywhere" }}>
-          <div style={{ fontSize: 11, color: "#a6b4c6" }}>Total expenses</div>
-          <div style={{ fontSize: 15, fontWeight: 700, color: "#e2e8f0", margin: "3px 0 12px" }}>{fmt(total)}</div>
-          {valid && largest && <><div style={{ fontSize: 11, color: "#a6b4c6" }}>Largest category</div><div style={{ fontSize: 24, fontWeight: 700, color: largest.color, lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "#e2e8f0" }}>{largest.category}</div></>}
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>Total expenses</div>
+          <div style={{ fontSize: 15, fontWeight: 700, color: "var(--ink)", margin: "3px 0 12px" }}>{fmt(total)}</div>
+          {valid && <div style={{fontSize:12,marginBottom:10}}>Top 3: {rows.slice(0,3).reduce((n,r)=>n+r.pct,0).toFixed(1)}% of total</div>}
+          {active && <div>{active.category}: {fmt(active.amount)}</div>}
+          {valid && largest && <><div style={{ fontSize: 11, color: "var(--muted)" }}>Largest category</div><div style={{ fontSize: 24, fontWeight: 700, color: largest.color, lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "var(--ink)" }}>{largest.category}</div></>}
         </div>
       </div>
       <div className="share-list">
-        {!valid && <p style={{ fontSize: 12, color: "#a6b4c6" }}>Percentage chart unavailable for non-positive totals or negative categories.</p>}
+        {!valid && <p style={{ fontSize: 12, color: "var(--muted)" }}>Percentage chart unavailable for non-positive totals or negative categories.</p>}
         {valid && <div className="share-axis">{[0,25,50,75,100].map((tick) => <span key={tick}>{tick}%</span>)}</div>}
-        {rows.map((row) => <div key={row.category}>
+        {rows.map((row) => <div key={row.category} role="button" tabIndex={0} aria-pressed={active?.category===row.category} onClick={()=>setSelected(v=>v===row.category?null:row.category)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(v=>v===row.category?null:row.category);}}} style={{cursor:"pointer",padding:"4px 0"}}>
           <div className="share-label">
-            <span className="share-name"><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: 2, background: row.color, flexShrink: 0 }} /><span style={{ color: "#e2e8f0" }}>{row.category}</span></span>
-            <span className="share-values"><strong style={{ color: "#e2e8f0", fontWeight: 600 }}>{fmt(row.amount)}</strong>{valid && <span style={{ color: "#b5c2d3", minWidth: 42, textAlign: "right" }}>{row.pct.toFixed(1)}%</span>}</span>
+            <span className="share-name"><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: 2, background: row.color, flexShrink: 0 }} /><span style={{ color: "var(--ink)" }}>{row.category}</span></span>
+            <span className="share-values"><strong style={{ color: "var(--ink)", fontWeight: 600 }}>{fmt(row.amount)}</strong>{valid && <span style={{ color: "var(--muted)", minWidth: 42, textAlign: "right" }}>{row.pct.toFixed(1)}%</span>}</span>
           </div>
           {valid && <div className="share-track" style={{ marginTop: 5 }} role="img" aria-label={`${row.category}: ${row.pct.toFixed(1)}% of total expenses`}><div style={{ width: `${row.pct}%`, height: "100%", borderRadius: 4, background: row.color, transition: "width .4s" }} /></div>}
         </div>)}
@@ -1118,7 +1122,7 @@ function KinKinApp({ session, onSignOut, member }) {
   const trucks = [...new Set([...trips.map((t) => t.nopol), ...expenses.map((e) => e.truck)])].filter(Boolean);
 
   if (loadFailed || storageError) return (
-    <main style={{ padding: 32, color: "#e2e8f0", background: "#0c1420", minHeight: "100vh" }}>
+    <main style={{ padding: 32, color: "var(--ink)", background: "var(--page)", minHeight: "100vh" }}>
       <h2>{loadFailed ? "Ledger could not be loaded" : "Changes have not been saved"}</h2>
       <p role="alert" style={{ margin: "16px 0" }}>{storageError}</p>
       <p>Editing is paused to protect your records. {loadFailed ? "Check the connection and migration status, then reload." : "Download your unsaved work before reloading. Compare it with the latest ledger before making changes again."}</p>
@@ -1132,27 +1136,27 @@ function KinKinApp({ session, onSignOut, member }) {
   );
 
   if (appLoading) return (
-    <div style={{ minHeight: "100vh", background: "#0c1420", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 20 }}>
+    <div style={{ minHeight: "100vh", background: "var(--page)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 20 }}>
       <img src="/logo-light.png" alt="Kin Kin Trukindo" style={{ height: 80, width: "auto", objectFit: "contain", opacity: 0.85 }} />
-      <div style={{ width: 40, height: 40, border: "3px solid rgba(255,255,255,0.08)", borderTopColor: "#c8a86b", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
+      <div style={{ width: 40, height: 40, border: "3px solid rgba(var(--ink-rgb),0.08)", borderTopColor: "var(--gold)", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
       <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
     </div>
   );
 
   return (
-    <div style={{ fontFamily: "'Inter', system-ui, sans-serif", background: "#0c1420", minHeight: "100vh", color: "#e2e8f0", width: "100%", overflowX: "hidden" }}>
+    <div style={{ fontFamily: "'Source Sans 3', system-ui, sans-serif", background: "var(--page)", minHeight: "100vh", color: "var(--ink)", width: "100%", overflowX: "hidden" }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800&family=Inter:wght@400;500;600&display=swap');
         * { box-sizing: border-box; margin: 0; padding: 0; }
-        html, body { background: #0c1420; color: #e2e8f0; overflow-x: hidden; width: 100%; }
+        html, body { background: var(--page); color: var(--ink); overflow-x: hidden; width: 100%; }
         #root { width: 100%; }
-        body, input, select, textarea, button, table { font-family: 'Inter', system-ui, sans-serif; }
+        body, input, select, textarea, button, table { font-family: 'Source Sans 3', system-ui, sans-serif; }
         h1, h2, h3, h4 { font-family: 'Montserrat', sans-serif; font-weight: 700; }
         td, th { font-variant-numeric: tabular-nums; }
-        ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: #0c1420; } ::-webkit-scrollbar-thumb { background: #c8a86b; }
-        input, select, textarea { background: #0f1c2a !important; color: #e2e8f0 !important; border-color: rgba(255,255,255,0.12) !important; padding: 8px 12px; border-radius: 4px; font-family: inherit; font-size: 13px; width: 100%; outline: none; }
-        input::placeholder { color: rgba(255,255,255,0.25) !important; }
-        input:focus, select:focus { border-color: #c8a86b !important; }
+        ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: var(--page); } ::-webkit-scrollbar-thumb { background: var(--gold); }
+        input, select, textarea { background: var(--input) !important; color: var(--ink) !important; border-color: rgba(var(--ink-rgb),0.12) !important; padding: 8px 12px; border-radius: 4px; font-family: inherit; font-size: 13px; width: 100%; outline: none; }
+        input::placeholder { color: var(--faint) !important; }
+        input:focus, select:focus { border-color: var(--gold) !important; }
         button { cursor: pointer; font-family: inherit; }
         .tag { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 500; }
       `}</style>
@@ -1161,23 +1165,23 @@ function KinKinApp({ session, onSignOut, member }) {
       <input ref={globalFileRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handleGlobalImport} />
 
       {/* Header */}
-      <div style={{ background: "#0d1e30", borderBottom: "2px solid #c8a86b", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
+      <div style={{ background: "var(--nav)", borderBottom: "2px solid var(--gold)", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <img src="/logo-light.png" alt="KinKin Logo" style={{ height: 40, width: 40, objectFit: "contain" }} />
           {isMobile ? (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#e2e8f0", fontWeight: 800, letterSpacing: 0.5 }}>Kin Kin Trukindo</div>
+            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--ink)", fontWeight: 800, letterSpacing: 0.5 }}>Kin Kin Trukindo</div>
           ) : (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", color: "#e2e8f0", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
+            <div style={{ fontFamily: "'Montserrat', sans-serif", color: "var(--ink)", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
               <div style={{ fontSize: 14 }}>Kin Kin Trukindo, Ltd.</div>
-              <div style={{ fontSize: 9, color: "#c8a86b", letterSpacing: 1.5, fontFamily: "'Inter', sans-serif", fontWeight: 500, marginTop: 2 }}>FREIGHT & LOGISTICS</div>
+              <div style={{ fontSize: 9, color: "var(--gold)", letterSpacing: 1.5, fontFamily: "'Source Sans 3', sans-serif", fontWeight: 500, marginTop: 2 }}>FREIGHT & LOGISTICS</div>
             </div>
           )}
           {/* Save status indicator */}
           <div style={{
-            fontSize: 9, fontWeight: 700, letterSpacing: "0.8px", textTransform: "uppercase",
+            fontSize: 9, fontWeight: 700, letterSpacing: "0.8px", textTransform: "none",
             padding: "2px 8px", borderRadius: 20, marginLeft: 6,
             background: saveStatus === "saved" ? "rgba(52,211,153,0.15)" : saveStatus === "saving" ? "rgba(200,168,107,0.15)" : "rgba(248,113,113,0.15)",
-            color: saveStatus === "saved" ? "#34d399" : saveStatus === "saving" ? "#c8a86b" : "#f87171",
+            color: saveStatus === "saved" ? "var(--positive)" : saveStatus === "saving" ? "var(--gold)" : "var(--negative)",
             border: `1px solid ${saveStatus === "saved" ? "rgba(52,211,153,0.3)" : saveStatus === "saving" ? "rgba(200,168,107,0.3)" : "rgba(248,113,113,0.3)"}`,
           }}>
             {saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving..." : "Save failed"}
@@ -1189,9 +1193,9 @@ function KinKinApp({ session, onSignOut, member }) {
             {TABS.map((t) => (
               <button key={t.key} onClick={() => setTab(t.key)} style={{
                 background: tab === t.key ? "rgba(200,168,107,0.12)" : "transparent",
-                color: tab === t.key ? "#e2e8f0" : "rgba(255,255,255,0.45)",
+                color: tab === t.key ? "var(--ink)" : "var(--muted)",
                 border: "none",
-                borderBottom: tab === t.key ? "2px solid #c8a86b" : "2px solid transparent",
+                borderBottom: tab === t.key ? "2px solid var(--gold)" : "2px solid transparent",
                 padding: "6px 14px", fontSize: 12, fontWeight: tab === t.key ? 600 : 500,
                 transition: "all .15s", height: 56, borderRadius: 0,
               }}>
@@ -1205,9 +1209,9 @@ function KinKinApp({ session, onSignOut, member }) {
 
       {/* Mobile bottom navigation */}
       {isMobile && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#0d1e30", borderTop: "1px solid rgba(200,168,107,0.4)", display: "flex", zIndex: 500, paddingBottom: "env(safe-area-inset-bottom)" }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--nav)", borderTop: "1px solid rgba(200,168,107,0.4)", display: "flex", zIndex: 500, paddingBottom: "env(safe-area-inset-bottom)" }}>
           {TABS.map((t) => (
-            <button key={t.key} onClick={() => setTab(t.key)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "8px 2px 10px", background: "transparent", border: "none", borderTop: tab === t.key ? "2px solid #c8a86b" : "2px solid transparent", color: tab === t.key ? "#c8a86b" : "rgba(255,255,255,0.3)", fontFamily: "inherit" }}>
+            <button key={t.key} onClick={() => setTab(t.key)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "8px 2px 10px", background: "transparent", border: "none", borderTop: tab === t.key ? "2px solid var(--gold)" : "2px solid transparent", color: tab === t.key ? "var(--gold)" : "var(--faint)", fontFamily: "inherit" }}>
               <span style={{ fontSize: 9, marginTop: 3, letterSpacing: 0.3, fontWeight: tab === t.key ? 600 : 400 }}>{t.short}</span>
             </button>
           ))}
@@ -1216,7 +1220,7 @@ function KinKinApp({ session, onSignOut, member }) {
 
       {/* Toast */}
       {toast && (
-        <div style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "#162030" : "#162030", border: `1px solid ${toast.type === "success" ? "#34d399" : "#f87171"}`, color: toast.type === "success" ? "#34d399" : "#f87171", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
+        <div style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "var(--panel)" : "var(--panel)", border: `1px solid ${toast.type === "success" ? "var(--positive)" : "var(--negative)"}`, color: toast.type === "success" ? "var(--positive)" : "var(--negative)", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
           {toast.msg}
         </div>
       )}
@@ -1229,7 +1233,7 @@ function KinKinApp({ session, onSignOut, member }) {
         const plan = preview ? importReview.plan : null;
         const noOp = summary?.nothingToSave;
         const actionNames = { add: "New", update: "Updated", skip: "Unchanged", review: "Needs review" };
-        const actionColors = { add: "#6ee7b7", update: "#f6d28a", skip: "#b5c2d3", review: "#fca5a5" };
+        const actionColors = { add: "var(--positive)", update: "#f6d28a", skip: "var(--muted)", review: "var(--negative)" };
         const signed = (n) => (n > 0 ? "+" : "") + fmt(n);
         const tripRows = preview ? parsed.trips.map((incoming, i) => ({ ...(plan.tripPlan[i] || { incoming, action: "review" }), i })) : [];
         const expenseRows = preview ? parsed.expenses.map((incoming, i) => ({ ...(plan.expensePlan[i] || { incoming, action: "review" }), i })) : [];
@@ -1260,37 +1264,37 @@ function KinKinApp({ session, onSignOut, member }) {
         return <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.78)", zIndex: 1000, display: "grid", placeItems: "center", padding: 12 }}>
           <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
             <style>{`
-              .import-dialog { width: 100%; max-width: 720px; max-height: 94vh; max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #c8a86b55; border-radius: 14px; background: #162030; color: #e2e8f0; text-align: left; font-size: 13px; line-height: 1.5; box-shadow: 0 20px 70px #0008; }
-              .import-dialog h2, .import-dialog h3, .import-dialog h4 { color: #f1f5f9; margin: 0; line-height: 1.35; }
+              .import-dialog { width: 100%; max-width: 720px; max-height: 94vh; max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid color-mix(in srgb, var(--gold) 33%, transparent); border-radius: 14px; background: var(--panel); color: var(--ink); text-align: left; font-size: 13px; line-height: 1.5; box-shadow: 0 20px 70px #0008; }
+              .import-dialog h2, .import-dialog h3, .import-dialog h4 { color: var(--ink); margin: 0; line-height: 1.35; }
               .import-dialog h2 { font-size: 19px; } .import-dialog h3 { font-size: 15px; } .import-dialog h4 { font-size: 13px; }
-              .import-dialog .imp-header { padding: 18px 20px 14px; border-bottom: 1px solid #ffffff14; }
+              .import-dialog .imp-header { padding: 18px 20px 14px; border-bottom: 1px solid var(--rule); }
               .import-dialog .imp-body { overflow-y: auto; min-height: 0; padding: 18px 20px; display: grid; gap: 14px; }
-              .import-dialog .imp-footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid #ffffff14; background: #162030; }
+              .import-dialog .imp-footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid var(--rule); background: var(--panel); }
               .import-dialog .imp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-              .import-dialog .imp-muted { color: #b5c2d3; font-size: 12px; }
-              .import-dialog .imp-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: #a6b4c6; font-size: 11px; }
-              .import-dialog .imp-steps strong { color: #e4c58a; }
-              .import-dialog .imp-card { padding: 14px; border: 1px solid #ffffff16; border-radius: 9px; background: #101b2a; display: grid; gap: 10px; min-width: 0; }
+              .import-dialog .imp-muted { color: var(--muted); font-size: 12px; }
+              .import-dialog .imp-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: var(--muted); font-size: 11px; }
+              .import-dialog .imp-steps strong { color: var(--gold-text); }
+              .import-dialog .imp-card { padding: 14px; border: 1px solid var(--rule); border-radius: 9px; background: #101b2a; display: grid; gap: 10px; min-width: 0; }
               .import-dialog .imp-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
-              .import-dialog .imp-metric { background: #0c1420; padding: 10px; border: 1px solid #ffffff14; border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
+              .import-dialog .imp-metric { background: var(--page); padding: 10px; border: 1px solid var(--rule); border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
               .import-dialog .imp-metric strong { display: block; font-size: 23px; line-height: 1.2; margin-top: 4px; font-variant-numeric: tabular-nums; }
               .import-dialog .imp-records { max-height: 340px; overflow: auto; display: grid; gap: 8px; margin-top: 10px; }
-              .import-dialog .imp-record { padding: 12px; border: 1px solid #ffffff16; background: #0c1420; border-radius: 7px; display: grid; gap: 8px; overflow-wrap: anywhere; }
+              .import-dialog .imp-record { padding: 12px; border: 1px solid var(--rule); background: var(--page); border-radius: 7px; display: grid; gap: 8px; overflow-wrap: anywhere; }
               .import-dialog .imp-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 5px 12px; font-size: 12px; }
-              .import-dialog .imp-old { color: #a6b4c6; text-decoration: line-through; }
+              .import-dialog .imp-old { color: var(--muted); text-decoration: line-through; }
               .import-dialog .imp-badge { font-size: 11px; font-weight: 700; border: 1px solid currentColor; padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
-              .import-dialog summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #e2e8f0; overflow-wrap: anywhere; }
+              .import-dialog summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
               .import-dialog .imp-label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; }
               .import-dialog .imp-label :is(input,select,textarea) { min-height: 40px; width: 100%; box-sizing: border-box; }
               .import-dialog .imp-label textarea { min-height: 74px; resize: vertical; }
               .import-dialog .imp-check { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
-              .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: #c8a86b; }
-              .import-dialog .imp-button { border: 1px solid #ffffff28; background: transparent; color: #e2e8f0; padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
-              .import-dialog .imp-primary { background: #c8a86b; color: #0c1420; border-color: #c8a86b; }
+              .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--gold); }
+              .import-dialog .imp-button { border: 1px solid #ffffff28; background: transparent; color: var(--ink); padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
+              .import-dialog .imp-primary { background: var(--gold); color: var(--page); border-color: var(--gold); }
               .import-dialog .imp-button:disabled { opacity: .45; cursor: not-allowed; }
-              .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid #e4c58a; outline-offset: 2px; }
+              .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 2px; }
               .import-dialog .imp-table { width: 100%; min-width: 430px; border-collapse: collapse; font-size: 12px; }
-              .import-dialog .imp-table th, .import-dialog .imp-table td { text-align: right; padding: 7px; border-bottom: 1px solid #ffffff16; white-space: nowrap; }
+              .import-dialog .imp-table th, .import-dialog .imp-table td { text-align: right; padding: 7px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
               .import-dialog .imp-table th:first-child, .import-dialog .imp-table td:first-child { text-align: left; }
               @media(max-width: 480px) { .import-dialog .imp-header,.import-dialog .imp-body,.import-dialog .imp-footer { padding: 14px; } .import-dialog .imp-metric { padding: 8px; } .import-dialog .imp-metric strong { font-size: 20px; } .import-dialog .imp-footer .imp-primary { flex: 1 1 100%; } }
             `}</style>
@@ -1300,16 +1304,16 @@ function KinKinApp({ session, onSignOut, member }) {
               <div className="imp-steps"><span>{preview ? "✓ Upload" : <strong>1. Upload</strong>}</span><span>{preview ? <strong>2. Review changes</strong> : "2. Review changes"}</span><span>3. Save</span></div>
             </header>
             <div className="imp-body">
-              {uploadModal.error && <div className="imp-card" role="alert" style={{ color: "#fca5a5" }}>{uploadModal.error}</div>}
+              {uploadModal.error && <div className="imp-card" role="alert" style={{ color: "var(--negative)" }}>{uploadModal.error}</div>}
               {!preview ? <div className="imp-card">
                 <h3>Which month is this report for?</h3>
                 <label className="imp-label">Accounting month<input type="month" value={uploadModal.monthYear} disabled={importing} onChange={(e) => setUploadModal({ ...uploadModal, monthYear: e.target.value })} /></label>
                 <p className="imp-muted">We'll compare the spreadsheet with existing trips and expenses for the selected period. Nothing is saved until you confirm.</p>
               </div> : <>
-                <div className="imp-card" style={noOp ? { borderColor: "#34d39966", background: "#102a29" } : {}}>
-                  <h3 style={{ color: noOp ? "#6ee7b7" : "#f1f5f9" }}>{noOp ? "✓ You're already up to date" : summary.reconciliationOnly ? "No transaction changes" : !summary.complete ? "Some records need review" : summary.changes ? "Review the changes" : "No changes detected — review required"}</h3>
+                <div className="imp-card" style={noOp ? { borderColor: "color-mix(in srgb, var(--positive) 40%, transparent)", background: "var(--green-panel)" } : {}}>
+                  <h3 style={{ color: noOp ? "var(--positive)" : "var(--ink)" }}>{noOp ? "✓ You're already up to date" : summary.reconciliationOnly ? "No transaction changes" : !summary.complete ? "Some records need review" : summary.changes ? "Review the changes" : "No changes detected — review required"}</h3>
                   <p>{noOp ? `All ${summary.unchanged} records match your database. Nothing needs to be saved.` : summary.reconciliationOnly ? "The transactions match. You can still review and save the workbook's cash reconciliation." : !summary.complete ? "Resolve the issues below before the comparison can be completed." : "Only new and updated transactions will be saved. Existing records not in this file will be retained."}</p>
-                  <div className="imp-metrics">{[["New", summary.added, "#6ee7b7"], ["Updated", summary.updated, "#f6d28a"], ["Unchanged", summary.unchanged, "#b5c2d3"]].map(([label, count, color]) => <div key={label} className="imp-metric"><span className="imp-muted">{label}</span><strong style={{ color }}>{summary.complete ? count : "—"}</strong></div>)}</div>
+                  <div className="imp-metrics">{[["New", summary.added, "var(--positive)"], ["Updated", summary.updated, "#f6d28a"], ["Unchanged", summary.unchanged, "var(--muted)"]].map(([label, count, color]) => <div key={label} className="imp-metric"><span className="imp-muted">{label}</span><strong style={{ color }}>{summary.complete ? count : "—"}</strong></div>)}</div>
                   <div className="imp-muted">{parsed.trips.length} trips · {parsed.expenses.length} expenses checked</div>
                 </div>
                 {summary.complete && <div className="imp-card">
@@ -1320,7 +1324,7 @@ function KinKinApp({ session, onSignOut, member }) {
                   {!noOp && <p className="imp-muted">Net differences from existing records, not spreadsheet totals. Trip costs may also appear in expense records; do not add these figures together.</p>}
                   <details><summary className="imp-muted">View original spreadsheet totals</summary><div className="imp-fields" style={{ marginTop: 8 }}><div>Invoiced: {fmt(parsed.trips.reduce((sum,t) => sum + Number(t.jual || 0),0))}</div><div>Expenses: {fmt(parsed.expenses.reduce((sum,e) => sum + Number(e.amount || 0),0))}</div></div></details>
                 </div>}
-                {!noOp && importReview.errors.length > 0 && <section className="imp-card" role="alert" style={{ borderColor: "#f8717166" }}><h3 style={{ color: "#fca5a5" }}>Resolve before saving ({importReview.errors.length})</h3>{importReview.errors.map((message) => <p key={message} style={{ color: "#fca5a5" }}>• {message}</p>)}</section>}
+                {!noOp && importReview.errors.length > 0 && <section className="imp-card" role="alert" style={{ borderColor: "color-mix(in srgb, var(--negative) 40%, transparent)" }}><h3 style={{ color: "var(--negative)" }}>Resolve before saving ({importReview.errors.length})</h3>{importReview.errors.map((message) => <p key={message} style={{ color: "var(--negative)" }}>• {message}</p>)}</section>}
                 {changeTrips.length > 0 && <details className="imp-card" open><summary>Trips to review ({changeTrips.length})</summary><p className="imp-muted">Correct transaction values in the source spreadsheet, then upload again.</p>{renderTrips(changeTrips)}</details>}
                 {changeExpenses.length > 0 && <details className="imp-card" open><summary>Expenses to review ({changeExpenses.length})</summary><p className="imp-muted">{parsed.structured ? "Payment sources are defined in the workbook." : "Check who paid each expense. Legacy expenses default to petty cash."} No cash transfers are created by importing.</p>{renderExpenses(changeExpenses)}</details>}
                 {(sameTrips.length > 0 || sameExpenses.length > 0) && <details className="imp-card"><summary>Unchanged records ({sameTrips.length + sameExpenses.length})</summary><p className="imp-muted">These records will be skipped unless you change a payment classification.</p>{sameTrips.length > 0 && <details><summary>Trips ({sameTrips.length})</summary>{renderTrips(sameTrips)}</details>}{sameExpenses.length > 0 && <details><summary>Expenses ({sameExpenses.length})</summary>{renderExpenses(sameExpenses)}</details>}</details>}
@@ -1349,28 +1353,28 @@ function KinKinApp({ session, onSignOut, member }) {
       {/* Confirmation Modal — replaces window.confirm */}
       {confirmModal && (
         <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#f87171", fontWeight: 700, marginBottom: 12 }}>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
+            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--negative)", fontWeight: 700, marginBottom: 12 }}>
               {confirmModal.title}
             </h3>
-            <p style={{ fontSize: 13, color: "rgba(255,255,255,0.45)", marginBottom: 14, lineHeight: 1.5 }}>
+            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 14, lineHeight: 1.5 }}>
               {confirmModal.message}
             </p>
             {confirmModal.details && (
-              <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, padding: 12, marginBottom: 14, fontSize: 12, color: "rgba(255,255,255,0.45)", whiteSpace: "pre-line", fontFamily: "monospace" }}>
+              <div style={{ background: "var(--page)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 4, padding: 12, marginBottom: 14, fontSize: 12, color: "var(--muted)", whiteSpace: "pre-line", fontFamily: "monospace" }}>
                 {confirmModal.details}
               </div>
             )}
             {confirmModal.warning && (
-              <div style={{ color: "#f87171", fontSize: 12, fontWeight: 600, marginBottom: 16 }}>
+              <div style={{ color: "var(--negative)", fontSize: 12, fontWeight: 600, marginBottom: 16 }}>
                 {confirmModal.warning}
               </div>
             )}
             <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-              <button onClick={() => setConfirmModal(null)} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setConfirmModal(null)} style={{ background: "transparent", color: "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 Cancel
               </button>
-              <button onClick={confirmModal.onConfirm} style={{ background: "#f87171", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+              <button onClick={confirmModal.onConfirm} style={{ background: "var(--negative)", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                 Yes, Delete
               </button>
             </div>
@@ -1382,10 +1386,10 @@ function KinKinApp({ session, onSignOut, member }) {
 
       {deleteGuard && (
         <div style={{ position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.8)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
-          <div style={{ background:"#162030",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
-            <h3 style={{ fontFamily:"'Montserrat',sans-serif",fontSize:16,color:"#f87171",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
-            <p style={{ fontSize:13,color:"rgba(255,255,255,0.45)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
-            <p style={{ fontSize:12,color:"rgba(255,255,255,0.25)",marginBottom:8 }}>Type DELETE to proceed:</p>
+          <div style={{ background:"var(--panel)",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
+            <h3 style={{ fontFamily:"'Montserrat',sans-serif",fontSize:16,color:"var(--negative)",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
+            <p style={{ fontSize:13,color:"var(--muted)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
+            <p style={{ fontSize:12,color:"var(--faint)",marginBottom:8 }}>Type DELETE to proceed:</p>
             <input
               type="text" value={deleteGuardCode} autoFocus
               onChange={(e) => { setDeleteGuardCode(e.target.value); setDeleteGuardErr(false); }}
@@ -1393,23 +1397,23 @@ function KinKinApp({ session, onSignOut, member }) {
                 if (deleteGuardCode === "DELETE") { deleteGuard.onConfirm(); setDeleteGuard(null); }
                 else setDeleteGuardErr(true);
               }}}
-              style={{ width:"100%",padding:"8px 10px",border:`1px solid ${deleteGuardErr?"#f87171":"rgba(255,255,255,0.08)"}`,borderRadius:4,fontSize:13,outline:"none",boxSizing:"border-box",marginBottom:deleteGuardErr?4:14 }}
+              style={{ width:"100%",padding:"8px 10px",border:`1px solid ${deleteGuardErr?"var(--negative)":"rgba(var(--ink-rgb),0.08)"}`,borderRadius:4,fontSize:13,outline:"none",boxSizing:"border-box",marginBottom:deleteGuardErr?4:14 }}
               placeholder="Type DELETE"
             />
-            {deleteGuardErr && <p style={{ color:"#f87171",fontSize:11,marginBottom:10 }}>Type DELETE exactly.</p>}
+            {deleteGuardErr && <p style={{ color:"var(--negative)",fontSize:11,marginBottom:10 }}>Type DELETE exactly.</p>}
             <div style={{ display:"flex",gap:10,justifyContent:"flex-end" }}>
-              <button onClick={() => setDeleteGuard(null)} style={{ background:"transparent",color:"rgba(255,255,255,0.45)",border:"1px solid rgba(255,255,255,0.08)",padding:"9px 18px",borderRadius:4,fontSize:12,cursor:"pointer" }}>Cancel</button>
+              <button onClick={() => setDeleteGuard(null)} style={{ background:"transparent",color:"var(--muted)",border:"1px solid rgba(var(--ink-rgb),0.08)",padding:"9px 18px",borderRadius:4,fontSize:12,cursor:"pointer" }}>Cancel</button>
               <button onClick={() => {
                 if (deleteGuardCode === "DELETE") { deleteGuard.onConfirm(); setDeleteGuard(null); }
                 else setDeleteGuardErr(true);
-              }} style={{ background:"#f87171",color:"#fff",border:"none",padding:"9px 20px",borderRadius:4,fontWeight:700,fontSize:13,cursor:"pointer" }}>Delete</button>
+              }} style={{ background:"var(--negative)",color:"#fff",border:"none",padding:"9px 20px",borderRadius:4,fontWeight:700,fontSize:13,cursor:"pointer" }}>Delete</button>
             </div>
           </div>
         </div>
       )}
 
-      <div style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
-        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign out</button><CustomerWebsiteLink /></div>
+      <div className="workspace" style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
+        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign out</button><CustomerWebsiteLink /></div>
         {tab === "dashboard" && <Dashboard trips={trips} expenses={expenses} kas={kas} trucks={trucks} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} grossProfit={grossProfit} netProfit={netProfit} kasBalance={kasBalance} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalAssetsValue={totalAssetsValue} loans={loans} loanPayments={loanPayments} assets={assets} loanMonthOverrides={loanMonthOverrides} setLoanMonthOverrides={setLoanMonthOverrides} globalFileRef={globalFileRef} importing={importing} />}
         {tab === "trips" && <Trips trips={trips} setTrips={setTrips} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
         {tab === "expenses" && <Expenses expenses={expenses} setExpenses={setExpenses} trucks={trucks} pettyHolders={pettyHolders} setPettyTopups={setPettyTopups} pettyTopups={pettyTopups} setKas={setKas} kas={kas} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
@@ -1424,16 +1428,16 @@ function KinKinApp({ session, onSignOut, member }) {
       {!uploadModal && (
         <div style={{ position:"fixed", bottom:isMobile?80:24, right:20, zIndex:900, display:"flex", flexDirection:"column-reverse", alignItems:"flex-end", gap:10 }}>
           {fabOpen && !fabMode && (
-            <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:8, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", marginBottom:6 }}>
+            <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:8, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", marginBottom:6 }}>
               {[
-                { key:"cash-in",  label:"Cash In",   color:"#34d399" },
-                { key:"cash-out", label:"Cash Out",  color:"#f87171" },
-                { key:"expense",  label:"Expense",   color:"#c8a86b" },
-                { key:"trip",     label:"New Trip",  color:"#60a5fa" },
+                { key:"cash-in",  label:"Cash In",   color:"var(--positive)" },
+                { key:"cash-out", label:"Cash Out",  color:"var(--negative)" },
+                { key:"expense",  label:"Expense",   color:"var(--gold)" },
+                { key:"trip",     label:"New Trip",  color:"var(--blue)" },
               ].map(a => (
                 <div key={a.key} onClick={() => { setFabMode(a.key); setFabForm({ date: today(), amount: "", description: "", truck: localStorage.getItem("kkLastPlate")||"", type: a.key==="cash-in"?"in":"out" }); }}
-                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"#e2e8f0" }}
-                  onMouseEnter={e => e.currentTarget.style.background="rgba(255,255,255,0.05)"}
+                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"var(--ink)" }}
+                  onMouseEnter={e => e.currentTarget.style.background="rgba(var(--ink-rgb),0.05)"}
                   onMouseLeave={e => e.currentTarget.style.background="transparent"}
                 >
                   <div style={{ width:8, height:8, borderRadius:"50%", background:a.color, flexShrink:0 }}></div>
@@ -1443,26 +1447,26 @@ function KinKinApp({ session, onSignOut, member }) {
             </div>
           )}
           {fabOpen && fabMode && (
-            <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
+            <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
               <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
-                <span style={{ fontFamily:"'Montserrat',sans-serif", fontSize:13, fontWeight:700, color:"#e2e8f0" }}>
+                <span style={{ fontFamily:"'Montserrat',sans-serif", fontSize:13, fontWeight:700, color:"var(--ink)" }}>
                   {fabMode==="cash-in"?"Cash In":fabMode==="cash-out"?"Cash Out":fabMode==="expense"?"Expense":"New Trip"}
                 </span>
-                <button onClick={() => setFabMode(null)} style={{ background:"transparent", border:"none", color:"rgba(255,255,255,0.4)", cursor:"pointer", fontSize:16 }}>×</button>
+                <button onClick={() => setFabMode(null)} style={{ background:"transparent", border:"none", color:"var(--muted)", cursor:"pointer", fontSize:16 }}>×</button>
               </div>
               <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
                 <input type="date" value={fabForm.date||today()} onChange={e=>setFabForm({...fabForm,date:e.target.value})}
-                  style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                  style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 {(fabMode==="expense"||fabMode==="trip") && (
                   <input placeholder={fabMode==="trip"?"Destination":"Description"} value={fabForm.description||""} onChange={e=>setFabForm({...fabForm,description:e.target.value})}
-                    style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                    style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 )}
                 {(fabMode==="cash-in"||fabMode==="cash-out") && (
                   <input placeholder="Description" value={fabForm.description||""} onChange={e=>setFabForm({...fabForm,description:e.target.value})}
-                    style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                    style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 )}
                 <input type="number" placeholder="Amount (Rp)" value={fabForm.amount||""} onChange={e=>setFabForm({...fabForm,amount:e.target.value})}
-                  style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                  style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 <button
                   onClick={() => {
                     if (!fabForm.amount) return;
@@ -1486,7 +1490,7 @@ function KinKinApp({ session, onSignOut, member }) {
                     }
                     setFabMode(null); setFabOpen(false); setFabForm({});
                   }}
-                  style={{ background:"#c8a86b", border:"none", color:"#fff", padding:"8px", borderRadius:5, fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}
+                  style={{ background:"var(--gold)", border:"none", color:"var(--on-accent)", padding:"8px", borderRadius:5, fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}
                 >
                   Save
                 </button>
@@ -1494,7 +1498,7 @@ function KinKinApp({ session, onSignOut, member }) {
             </div>
           )}
           <div onClick={() => { setFabOpen(!fabOpen); if(fabOpen){setFabMode(null);} }}
-            style={{ width:48, height:48, background:"#c8a86b", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"#fff", userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
+            style={{ width:48, height:48, background:"var(--gold)", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"#fff", userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
           >+</div>
         </div>
       )}
@@ -1571,24 +1575,24 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
     });
 
   return (
-    <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20, overflowX: "auto", position: "relative" }}>
+    <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20, overflowX: "auto", position: "relative" }}>
       {/* Backdrop to close the edit popover on outside click */}
       {editingMonth && <div onClick={() => setEditingMonth(null)} style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 199 }} />}
 
-      <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>
+      <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>
         Operational Performance
       </h3>
-      <p style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 12 }}>Scheduled installments, not verified debt balances. Fleet surplus and coverage exclude overhead and are not accounting profit or formal DSCR. Monthly overrides remain available.</p>
+      <p style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>Scheduled installments, not verified debt balances. Fleet surplus and coverage exclude overhead and are not accounting profit or formal DSCR. Monthly overrides remain available.</p>
       {monthlyRows.length === 0 ? (
-        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>No trips or expenses recorded yet.</div>
+        <div style={{ fontSize: 12, color: "var(--muted)" }}>No trips or expenses recorded yet.</div>
       ) : (
         <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse", minWidth: 760 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-              <th style={{ textAlign: "left", padding: "6px 10px 6px 0", fontSize: 11, letterSpacing: 0.5 }}>MONTH</th>
-              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>TRIP GROSS PROFIT</th>
-              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>TRUCK ADDITIONAL EXPENSES</th>
-              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>LOAN OBLIGATIONS</th>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+              <th style={{ textAlign: "left", padding: "6px 10px 6px 0", fontSize: 11, letterSpacing: 0.5 }}>Month</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Trip Gross Profit</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Truck Additional Expenses</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Loan Obligations</th>
               <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Coverage Proxy</th>
               <th style={{ textAlign: "right", padding: "6px 0 6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Surplus After Debt Service</th>
             </tr>
@@ -1597,16 +1601,16 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
             {monthlyRows.map((r) => {
               const activeLoanIds = effectiveLoanIdsForMonth(r.key);
               return (
-                <tr key={r.key} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                  <td style={{ padding: "10px 10px 10px 0", color: "#e2e8f0", fontWeight: 600, whiteSpace: "nowrap" }}>{r.label}</td>
-                  <td style={{ textAlign: "right", padding: "10px", color: "rgba(255,255,255,0.75)" }}>{fmt(r.tripGrossProfit)}</td>
-                  <td style={{ textAlign: "right", padding: "10px", color: "#f87171" }}>−{fmt(r.truckAdditionalExpenses)}</td>
+                <tr key={r.key} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                  <td style={{ padding: "10px 10px 10px 0", color: "var(--ink)", fontWeight: 600, whiteSpace: "nowrap" }}>{r.label}</td>
+                  <td style={{ textAlign: "right", padding: "10px", color: "var(--muted)" }}>{fmt(r.tripGrossProfit)}</td>
+                  <td style={{ textAlign: "right", padding: "10px", color: "var(--negative)" }}>−{fmt(r.truckAdditionalExpenses)}</td>
                   <td style={{ textAlign: "right", padding: "10px", position: "relative" }}>
                     <button
                       onClick={(e) => { e.stopPropagation(); setEditingMonth(editingMonth === r.key ? null : r.key); }}
                       style={{
                         background: "transparent", border: "none", padding: 0, cursor: "pointer",
-                        color: "#f87171", fontSize: 13, textDecoration: "underline dotted",
+                        color: "var(--negative)", fontSize: 13, textDecoration: "underline dotted",
                       }}
                       title="Click to choose which loans apply to this month"
                     >
@@ -1617,25 +1621,25 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
                         onClick={(e) => e.stopPropagation()}
                         style={{
                           position: "absolute", top: "calc(100% + 6px)", right: 0, zIndex: 200,
-                          background: "#0d1e30", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 8,
+                          background: "var(--nav)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 8,
                           padding: "12px 14px", minWidth: 240, boxShadow: "0 8px 32px rgba(0,0,0,0.7)", textAlign: "left",
                         }}
                       >
-                        <div style={{ fontSize: 10, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 8 }}>
+                        <div style={{ fontSize: 10, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, marginBottom: 8 }}>
                           Loans applying to {r.label}
                         </div>
                         {loans.length === 0 ? (
-                          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>No loans set up in Fleet yet.</div>
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>No loans set up in Fleet yet.</div>
                         ) : (
                           loans.map((l) => (
-                            <label key={l.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 12, color: "rgba(255,255,255,0.75)", cursor: "pointer" }}>
+                            <label key={l.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 12, color: "var(--muted)", cursor: "pointer" }}>
                               <input
                                 type="checkbox"
                                 checked={activeLoanIds.includes(l.id)}
                                 onChange={() => toggleLoanForMonth(r.key, l.id)}
                               />
                               <span style={{ flex: 1 }}>{loanLabel(l)}</span>
-                              <span style={{ color: "rgba(255,255,255,0.45)" }}>{fmt(l.monthlyPayment)}</span>
+                              <span style={{ color: "var(--muted)" }}>{fmt(l.monthlyPayment)}</span>
                             </label>
                           ))
                         )}
@@ -1646,7 +1650,7 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
                               delete next[r.key];
                               setLoanMonthOverrides(next);
                             }}
-                            style={{ marginTop: 8, fontSize: 10, color: "rgba(255,255,255,0.4)", background: "transparent", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 4, padding: "3px 8px", cursor: "pointer" }}
+                            style={{ marginTop: 8, fontSize: 10, color: "var(--muted)", background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", borderRadius: 4, padding: "3px 8px", cursor: "pointer" }}
                           >
                             Reset to automatic
                           </button>
@@ -1654,10 +1658,10 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
                       </div>
                     )}
                   </td>
-                  <td style={{ textAlign: "right", padding: "10px", fontWeight: 600, color: r.dscr === null ? "rgba(255,255,255,0.45)" : r.dscr >= 1 ? "#34d399" : "#f87171" }}>
+                  <td style={{ textAlign: "right", padding: "10px", fontWeight: 600, color: r.dscr === null ? "var(--muted)" : r.dscr >= 1 ? "var(--positive)" : "var(--negative)" }}>
                     {r.dscr === null ? "N/A" : `${r.dscr.toFixed(2)}x`}
                   </td>
-                  <td style={{ textAlign: "right", padding: "10px 0 10px 10px", fontWeight: 700, color: r.operationalProfit >= 0 ? "#34d399" : "#f87171" }}>
+                  <td style={{ textAlign: "right", padding: "10px 0 10px 10px", fontWeight: 700, color: r.operationalProfit >= 0 ? "var(--positive)" : "var(--negative)" }}>
                     {fmt(r.operationalProfit)}
                   </td>
                 </tr>
@@ -1671,7 +1675,7 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
 }
 
 function CustomerWebsiteLink() {
-  return <a href="/" style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 14px", minHeight: 42, border: "1px solid rgba(200,168,107,0.35)", borderRadius: 8, color: "#c8a86b", background: "rgba(200,168,107,0.06)", fontSize: 12, fontWeight: 600, textDecoration: "none", whiteSpace: "nowrap" }}><span aria-hidden="true">←</span> Customer website</a>;
+  return <a href="/" style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 14px", minHeight: 42, border: "1px solid rgba(200,168,107,0.35)", borderRadius: 8, color: "var(--gold)", background: "rgba(200,168,107,0.06)", fontSize: 12, fontWeight: 600, textDecoration: "none", whiteSpace: "nowrap" }}><span aria-hidden="true">←</span> Customer website</a>;
 }
 
 function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProfit, kasBalance, tripCosts, truckOpsExpenses, overheadExpenses, totalCapitalInjected, totalLoanPrincipalRemaining, totalAssetsValue, loans, loanPayments, assets, loanMonthOverrides, setLoanMonthOverrides, globalFileRef, importing, kas }) {
@@ -1700,10 +1704,10 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>DASHBOARD OVERVIEW</h2>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Business Overview</h2>
         <button
           onClick={() => globalFileRef.current.click()}
-          style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "10px 22px", borderRadius: 6, fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 8px rgba(200,168,107,0.25)", cursor: "pointer" }}
+          style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 22px", borderRadius: 6, fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 8px rgba(200,168,107,0.25)", cursor: "pointer" }}
           title="Upload your employee's monthly Excel report"
         >
           {importing ? "Importing..." : "Import Excel Sheet"}
@@ -1713,14 +1717,14 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       {/* Welcome empty-state */}
       {trips.length === 0 && expenses.length === 0 && (
         <div style={{ background: "linear-gradient(135deg, #A3915915, #F0F0EE)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 10, padding: 28, marginBottom: 24, textAlign: "center" }}>
-          <div style={{ fontSize: 36, marginBottom: 10, color: "#c8a86b", fontFamily: "'Montserrat', sans-serif", fontWeight: 800 }}>KK</div>
-          <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
-          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 18, maxWidth: 520, margin: "0 auto 18px" }}>
+          <div style={{ fontSize: 36, marginBottom: 10, color: "var(--gold)", fontFamily: "'Montserrat', sans-serif", fontWeight: 800 }}>KK</div>
+          <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 18, maxWidth: 520, margin: "0 auto 18px" }}>
             Upload your employee&apos;s monthly Excel report to instantly populate trips, or add entries manually from the tabs above.
           </div>
           <button
             onClick={() => globalFileRef.current.click()}
-            style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "12px 32px", borderRadius: 6, fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+            style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "12px 32px", borderRadius: 6, fontSize: 14, fontWeight: 700, cursor: "pointer" }}
           >
             {importing ? "Importing..." : "Upload Excel Sheet"}
           </button>
@@ -1731,7 +1735,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16, marginBottom: 28 }}>
         {[
           {
-            label: "Total Revenue (Invoiced)", value: fmt(totalRevenue), color: "#60a5fa", icon: "▲",
+            label: "Total Revenue (Invoiced)", value: fmt(totalRevenue), color: "var(--blue)", icon: "▲",
             breakdown: trips.length === 0 ? [["No trips yet", ""]] : [
               ...trips.slice().sort((a,b) => b.jual - a.jual).map((t) => [`${t.date} · ${t.destination}`, fmt(t.jual)]),
               ["─────────", ""],
@@ -1739,7 +1743,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             ],
           },
           {
-            label: "Trip Gross Profit", value: fmt(grossProfit), color: "#34d399", icon: "◈",
+            label: "Trip Gross Profit", value: fmt(grossProfit), color: "var(--positive)", icon: "◈",
             breakdown: trips.length === 0 ? [["No trips yet", ""]] : [
               ...trips.slice().sort((a,b) => b.profit - a.profit).map((t) => [`${t.date} · ${t.destination}`, fmt(t.profit)]),
               ["─────────", ""],
@@ -1747,7 +1751,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             ],
           },
           {
-            label: "Truck Ops Expenses", value: fmt(truckOpsExpenses), color: "#c8a86b", icon: "▼",
+            label: "Truck Ops Expenses", value: fmt(truckOpsExpenses), color: "var(--gold)", icon: "▼",
             breakdown: (() => {
               const byCat = {};
               expenses.filter((e) => (e.expenseType || "truck") === "truck").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + (Number(e.amount) || 0); });
@@ -1756,7 +1760,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             })(),
           },
           {
-            label: "Overhead Expenses", value: fmt(overheadExpenses), color: "rgba(255,255,255,0.45)", icon: "▼",
+            label: "Overhead Expenses", value: fmt(overheadExpenses), color: "var(--muted)", icon: "▼",
             breakdown: (() => {
               const byCat = {};
               expenses.filter((e) => e.expenseType === "overhead").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + (Number(e.amount) || 0); });
@@ -1765,7 +1769,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             })(),
           },
           {
-            label: "Recorded Profit", value: fmt(netProfit), color: netProfit >= 0 ? "#34d399" : "#f87171", icon: "◉",
+            label: "Recorded Profit", value: fmt(netProfit), color: netProfit >= 0 ? "var(--positive)" : "var(--negative)", icon: "◉",
             breakdown: [
               ["Revenue", fmt(totalRevenue)],
               ["− Trip costs (COGS)", fmt(-tripCosts)],
@@ -1778,7 +1782,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             ],
           },
           {
-            label: "Cash Balance", value: fmt(kasBalance), color: "#c8a86b", icon: "◈",
+            label: "Cash Balance", value: fmt(kasBalance), color: "var(--gold)", icon: "◈",
             breakdown: (() => {
               const totalIn = kas.filter((k) => k.type === "in").reduce((s, k) => s + (Number(k.amount) || 0), 0);
               const totalOut = kas.filter((k) => k.type === "out").reduce((s, k) => s + (Number(k.amount) || 0), 0);
@@ -1794,32 +1798,32 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
           <div
             key={k.label}
             onClick={(e) => { e.stopPropagation(); setKpiPopup(kpiPopup === k.label ? null : k.label); }}
-            style={{ background: "#162030", border: `1px solid ${kpiPopup === k.label ? k.color + "88" : "rgba(255,255,255,0.08)"}`, borderRadius: 8, padding: "18px 20px", cursor: "pointer", transition: "border-color .15s", position: "relative", borderTop: `2px solid ${k.color}` }}
+            style={{ background: "var(--panel)", border: `1px solid ${kpiPopup === k.label ? "color-mix(in srgb, " + k.color + " 53%, transparent)" : "rgba(var(--ink-rgb),0.08)"}`, borderRadius: 8, padding: "18px 20px", cursor: "pointer", transition: "border-color .15s", position: "relative", borderTop: `2px solid ${k.color}` }}
             title="Click to see breakdown"
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
               <div style={{ fontSize: 20 }}>{k.icon}</div>
-              <div style={{ fontSize: 10, color: kpiPopup === k.label ? k.color : "rgba(255,255,255,0.45)" }}>{kpiPopup === k.label ? "▲" : "▼"}</div>
+              <div style={{ fontSize: 10, color: kpiPopup === k.label ? k.color : "var(--muted)" }}>{kpiPopup === k.label ? "▲" : "▼"}</div>
             </div>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4, marginTop: 6, textTransform: "uppercase", letterSpacing: 1 }}>{k.label}</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4, marginTop: 6, textTransform: "none", letterSpacing: 1 }}>{k.label}</div>
             <div style={{ fontSize: 18, fontWeight: 500, color: k.color }}>{k.value}</div>
 
             {/* Breakdown popup */}
             {kpiPopup === k.label && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "#0d1e30", border: `1px solid ${k.color}66`, borderRadius: 8, padding: "14px 16px", minWidth: 280, boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
+                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 280, boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                  <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
-                  <button onClick={(e) => { e.stopPropagation(); setKpiPopup(null); }} style={{ background: "transparent", border: "none", color: "rgba(255,255,255,0.45)", fontSize: 14, cursor: "pointer", lineHeight: 1 }}>✕</button>
+                  <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
+                  <button onClick={(e) => { e.stopPropagation(); setKpiPopup(null); }} style={{ background: "transparent", border: "none", color: "var(--muted)", fontSize: 14, cursor: "pointer", lineHeight: 1 }}>✕</button>
                 </div>
                 {k.breakdown.map(([label, val], i) => (
                   <div key={i} style={{
                     display: "flex", justifyContent: "space-between", alignItems: "center",
                     padding: "4px 0",
-                    borderBottom: label === "─────────" ? "1px solid rgba(255,255,255,0.08)" : "none",
-                    color: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? k.color : "rgba(255,255,255,0.45)",
+                    borderBottom: label === "─────────" ? "1px solid rgba(var(--ink-rgb),0.08)" : "none",
+                    color: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? k.color : "var(--muted)",
                     fontWeight: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? 700 : 400,
                     fontSize: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("BALANCE")) ? 13 : 12,
                   }}>
@@ -1844,24 +1848,24 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 
       {/* Truck Performance Table */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Truck Performance</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+          <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Truck Performance</h3>
           <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
             <thead>
-              <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-                <th style={{ textAlign: "left", padding: "6px 0" }}>PLATE</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>TRIPS</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>REVENUE</th>
+              <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+                <th style={{ textAlign: "left", padding: "6px 0" }}>Plate</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Trips</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Revenue</th>
                 <th style={{ textAlign: "right", padding: "6px 0" }}>Recorded Truck Profit</th>
               </tr>
             </thead>
             <tbody>
               {truckStats.map((t) => (
-                <tr key={t.nopol} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                  <td style={{ padding: "8px 0" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                <tr key={t.nopol} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                  <td style={{ padding: "8px 0" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
                   <td style={{ textAlign: "right", padding: "8px 0" }}>{t.trips}</td>
                   <td style={{ textAlign: "right", padding: "8px 0" }}>{fmt(t.revenue)}</td>
-                  <td style={{ textAlign: "right", padding: "8px 0", color: t.profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(t.profit)}</td>
+                  <td style={{ textAlign: "right", padding: "8px 0", color: t.profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(t.profit)}</td>
                 </tr>
               ))}
             </tbody>
@@ -1873,25 +1877,25 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 
       {/* Financing Summary */}
       {(totalCapitalInjected > 0 || totalAssetsValue > 0) && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Capital & Fleet Position</h3><p style={{fontSize:12,marginBottom:12}}>Loan balances are estimates based on recorded installments; principal and interest are not reconciled.</p>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
+          <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Capital & Fleet Position</h3><p style={{fontSize:12,marginBottom:12}}>Loan balances are estimates based on recorded installments; principal and interest are not reconciled.</p>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14 }}>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OWNER CAPITAL</div><div style={{ fontSize: 15, color: "#34d399" }}>{fmt(totalCapitalInjected)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Owner Capital</div><div style={{ fontSize: 15, color: "var(--positive)" }}>{fmt(totalCapitalInjected)}</div></div>
             
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Estimated Loan Balance</div><div style={{ fontSize: 15, color: "#f87171" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Fleet Purchase Cost</div><div style={{ fontSize: 15, color: "#c8a86b" }}>{fmt(totalAssetsValue)}</div></div>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>ACTIVE LOANS</div><div style={{ fontSize: 15, color: "#a78bfa" }}>{loans.filter((l) => { const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((s, p) => s + (Number(p.amount) || 0), 0); return paid < l.principal; }).length} / {loans.length}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Estimated Loan Balance</div><div style={{ fontSize: 15, color: "var(--negative)" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Fleet Purchase Cost</div><div style={{ fontSize: 15, color: "var(--gold)" }}>{fmt(totalAssetsValue)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Active Loans</div><div style={{ fontSize: 15, color: "var(--purple)" }}>{loans.filter((l) => { const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((s, p) => s + (Number(p.amount) || 0), 0); return paid < l.principal; }).length} / {loans.length}</div></div>
           </div>
         </div>
       )}
 
       {/* Recent Trips */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
-        <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Recent Trips</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
+        <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Recent Trips</h3>
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 560 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "DESTINATION", "PLATE", "CONTAINER", "TOTAL COST", "INVOICE", "PROFIT"].map((h) => (
                 <th key={h} style={{ textAlign: h === "DATE" || h === "DESTINATION" || h === "PLATE" || h === "CONTAINER" ? "left" : "right", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
@@ -1899,14 +1903,14 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
           </thead>
           <tbody>
             {[...trips].sort((a, b) => a.date.localeCompare(b.date)).slice(-6).reverse().map((t) => (
-              <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+              <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                 <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{t.date}</td>
-                <td style={{ padding: "8px 8px", color: "#e2e8f0", whiteSpace: "nowrap" }}>{t.destination}</td>
-                <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
-                <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)", whiteSpace: "nowrap" }}>{t.contNo}</td>
+                <td style={{ padding: "8px 8px", color: "var(--ink)", whiteSpace: "nowrap" }}>{t.destination}</td>
+                <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                <td style={{ padding: "8px 8px", color: "var(--muted)", whiteSpace: "nowrap" }}>{t.contNo}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", whiteSpace: "nowrap" }}>{fmt(t.total)}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", whiteSpace: "nowrap" }}>{fmt(t.jual)}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#34d399", whiteSpace: "nowrap" }}>{fmt(t.profit)}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--positive)", whiteSpace: "nowrap" }}>{fmt(t.profit)}</td>
               </tr>
             ))}
           </tbody>
@@ -2035,17 +2039,17 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>TRIPS</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Trips</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Trip"}
         </button>
       </div>
 
       {/* Period Filter */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-          <div style={{ fontSize: 12, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Period Filter</div>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{periodLabel} · {dateFiltered.length} entries</div>
+          <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Period Filter</div>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>{periodLabel} · {dateFiltered.length} entries</div>
         </div>
         <div style={{ display: "flex", gap: 6, marginTop: 12, flexWrap: "wrap", alignItems: "center" }}>
           {[
@@ -2056,9 +2060,9 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
             { key: "custom",       label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => selectPeriod(p.key)} style={{
-              background: filterPeriod === p.key ? "#c8a86b" : "#1e2d3e",
-              color: filterPeriod === p.key ? "#162030" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${filterPeriod === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: filterPeriod === p.key ? "var(--gold)" : "var(--raised)",
+              color: filterPeriod === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${filterPeriod === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
             }}>
               {p.label}
@@ -2067,7 +2071,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
           {filterPeriod === 'custom' && (
             <>
               <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
-              <span style={{ color: "rgba(255,255,255,0.45)" }}>→</span>
+              <span style={{ color: "var(--muted)" }}>→</span>
               <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
@@ -2075,41 +2079,41 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
       </div>
 
       {showAddForm && (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add New Trip</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add New Trip</h3>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>INVOICE NO</label><input placeholder="001/KK/V/2026" value={form.invNo} onChange={(e) => setForm({ ...form, invNo: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESTINATION *</label><input placeholder="e.g. Customer warehouse name" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>PLATE NUMBER</label><input placeholder="B9674UEJ" value={form.nopol} onChange={(e) => setForm({ ...form, nopol: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>CONTAINER NO</label><input placeholder="TEGU2917447" value={form.contNo} onChange={(e) => setForm({ ...form, contNo: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DRIVER ALLOWANCE (Rp)</label><input type="number" placeholder="350000" value={form.sangu} onChange={(e) => setForm({ ...form, sangu: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>MISC CHARGE LABEL</label><input placeholder="Port fee, toll gate, etc." value={form.lainLabel} onChange={(e) => setForm({ ...form, lainLabel: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>MISC AMOUNT</label><input type="number" placeholder="5000" value={form.lainAmt} onChange={(e) => setForm({ ...form, lainAmt: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>INVOICE AMOUNT *</label><input type="number" placeholder="1050000" value={form.jual} onChange={(e) => setForm({ ...form, jual: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Invoice No</label><input placeholder="001/KK/V/2026" value={form.invNo} onChange={(e) => setForm({ ...form, invNo: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESTINATION *</label><input placeholder="e.g. Customer warehouse name" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Plate Number</label><input placeholder="B9674UEJ" value={form.nopol} onChange={(e) => setForm({ ...form, nopol: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Container No</label><input placeholder="TEGU2917447" value={form.contNo} onChange={(e) => setForm({ ...form, contNo: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DRIVER ALLOWANCE (Rp)</label><input type="number" placeholder="350000" value={form.sangu} onChange={(e) => setForm({ ...form, sangu: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Misc Charge Label</label><input placeholder="Port fee, toll gate, etc." value={form.lainLabel} onChange={(e) => setForm({ ...form, lainLabel: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Misc Amount</label><input type="number" placeholder="5000" value={form.lainAmt} onChange={(e) => setForm({ ...form, lainAmt: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>INVOICE AMOUNT *</label><input type="number" placeholder="1050000" value={form.jual} onChange={(e) => setForm({ ...form, jual: e.target.value })} /></div>
         </div>
-        <div style={{ display: "flex", gap: 20, marginTop: 14, fontSize: 12, color: "rgba(255,255,255,0.45)" }}>
-          <span>Total Cost: <strong style={{ color: "#e2e8f0" }}>{fmt(total)}</strong></span>
-          <span>Profit: <strong style={{ color: profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(profit)}</strong></span>
+        <div style={{ display: "flex", gap: 20, marginTop: 14, fontSize: 12, color: "var(--muted)" }}>
+          <span>Total Cost: <strong style={{ color: "var(--ink)" }}>{fmt(total)}</strong></span>
+          <span>Profit: <strong style={{ color: profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(profit)}</strong></span>
         </div>
-        <button onClick={addTrip} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
+        <button onClick={addTrip} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
           + Add Trip
         </button>
       </div>
       )}
 
       {/* Trips Table */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center" }}>
           <div>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", textTransform: "uppercase", letterSpacing: 1 }}>All Trips ({dateFiltered.length})</h3>
-            <div style={{ fontSize: 10, color: "rgba(255,255,255,0.25)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>All Trips ({dateFiltered.length})</h3>
+            <div style={{ fontSize: 10, color: "var(--faint)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
           </div>
-          <span style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>Total Profit: <span style={{ color: "#34d399" }}>{fmt(dateFiltered.reduce((s, t) => s + t.profit, 0))}</span></span>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Total Profit: <span style={{ color: "var(--positive)" }}>{fmt(dateFiltered.reduce((s, t) => s + t.profit, 0))}</span></span>
         </div>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 800 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "INV NO", "DESTINATION", "PLATE", "CONTAINER", "DRIVER ALLOW.", "MISC", "TOTAL", "INVOICED", "PROFIT", ""].map((h) => (
                 <th key={h} style={{ textAlign: ["DRIVER ALLOW.", "MISC", "TOTAL", "INVOICED", "PROFIT"].includes(h) ? "right" : "left", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
@@ -2121,47 +2125,47 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
               if (isEditing) {
                 const editTotal = (Number(editForm.sangu) || 0) + (Number(editForm.lainAmt) || 0);
                 const editProfit = (Number(editForm.jual) || 0) - editTotal;
-                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "#e2e8f0" };
+                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "var(--ink)" };
                 return (
-                  <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                  <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                     <td style={{ padding: "6px 6px" }}><input type="date" value={editForm.date} onChange={(e) => setEditForm({ ...editForm, date: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Inv #" value={editForm.invNo} onChange={(e) => setEditForm({ ...editForm, invNo: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Destination" value={editForm.destination} onChange={(e) => setEditForm({ ...editForm, destination: e.target.value })} style={inputStyle} /></td>
-                    <td style={{ padding: "6px 6px" }}><input placeholder="Plate" value={editForm.nopol} onChange={(e) => setEditForm({ ...editForm, nopol: e.target.value })} style={{ ...inputStyle, color: "#c8a86b" }} /></td>
+                    <td style={{ padding: "6px 6px" }}><input placeholder="Plate" value={editForm.nopol} onChange={(e) => setEditForm({ ...editForm, nopol: e.target.value })} style={{ ...inputStyle, color: "var(--gold)" }} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Container" value={editForm.contNo} onChange={(e) => setEditForm({ ...editForm, contNo: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.sangu} onChange={(e) => setEditForm({ ...editForm, sangu: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 6px" }}>
                       <input placeholder="Label" value={editForm.lainLabel} onChange={(e) => setEditForm({ ...editForm, lainLabel: e.target.value })} style={{ ...inputStyle, marginBottom: 2 }} />
                       <input type="number" placeholder="Amount" value={editForm.lainAmt} onChange={(e) => setEditForm({ ...editForm, lainAmt: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} />
                     </td>
-                    <td style={{ padding: "6px 6px", textAlign: "right", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{fmt(editTotal)}</td>
+                    <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--muted)", fontSize: 11 }}>{fmt(editTotal)}</td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.jual} onChange={(e) => setEditForm({ ...editForm, jual: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
-                    <td style={{ padding: "6px 6px", textAlign: "right", color: editProfit >= 0 ? "#34d399" : "#f87171", fontSize: 11 }}>{fmt(editProfit)}</td>
+                    <td style={{ padding: "6px 6px", textAlign: "right", color: editProfit >= 0 ? "var(--positive)" : "var(--negative)", fontSize: 11 }}>{fmt(editProfit)}</td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(t.id)} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
-                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
+                      <button onClick={() => saveEdit(t.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
                 );
               }
               return (
-                <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{t.date}</td>
-                  <td style={{ padding: "8px 8px", color: t.invNo ? "rgba(255,255,255,0.45)" : "rgba(255,255,255,0.25)", fontSize: 11, fontStyle: t.invNo ? "normal" : "italic" }}>{t.invNo || "—"}</td>
+                  <td style={{ padding: "8px 8px", color: t.invNo ? "var(--muted)" : "var(--faint)", fontSize: 11, fontStyle: t.invNo ? "normal" : "italic" }}>{t.invNo || "—"}</td>
                   <td style={{ padding: "8px 8px" }}>{t.destination}</td>
-                  <td style={{ padding: "8px 8px" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
-                  <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{t.contNo}</td>
+                  <td style={{ padding: "8px 8px" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                  <td style={{ padding: "8px 8px", color: "var(--muted)", fontSize: 11 }}>{t.contNo}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.sangu)}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>
-                    {t.lainLabel && <span style={{ color: "rgba(255,255,255,0.45)", marginRight: 4, fontSize: 10 }}>{t.lainLabel}:</span>}
+                    {t.lainLabel && <span style={{ color: "var(--muted)", marginRight: 4, fontSize: 10 }}>{t.lainLabel}:</span>}
                     {fmt(t.lainAmt)}
                   </td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.total)}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.jual)}</td>
-                  <td style={{ padding: "8px 8px", textAlign: "right", color: t.profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(t.profit)}</td>
+                  <td style={{ padding: "8px 8px", textAlign: "right", color: t.profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(t.profit)}</td>
                   <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
-                    <button onClick={() => startEdit(t)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
-                    <button onClick={() => deleteTrip(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
+                    <button onClick={() => startEdit(t)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
+                    <button onClick={() => deleteTrip(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
                   </td>
                 </tr>
               );
@@ -2352,17 +2356,17 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>EXPENSES</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Expenses</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Expense"}
         </button>
       </div>
 
       {/* Period Filter */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-          <div style={{ fontSize: 12, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Period Filter</div>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{periodLabel} · {dateFiltered.length} entries</div>
+          <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Period Filter</div>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>{periodLabel} · {dateFiltered.length} entries</div>
         </div>
         <div style={{ display: "flex", gap: 6, marginTop: 12, flexWrap: "wrap", alignItems: "center" }}>
           {[
@@ -2373,9 +2377,9 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
             { key: "custom",       label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => selectPeriod(p.key)} style={{
-              background: filterPeriod === p.key ? "#c8a86b" : "#1e2d3e",
-              color: filterPeriod === p.key ? "#162030" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${filterPeriod === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: filterPeriod === p.key ? "var(--gold)" : "var(--raised)",
+              color: filterPeriod === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${filterPeriod === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
             }}>
               {p.label}
@@ -2384,7 +2388,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
           {filterPeriod === 'custom' && (
             <>
               <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
-              <span style={{ color: "rgba(255,255,255,0.45)" }}>→</span>
+              <span style={{ color: "var(--muted)" }}>→</span>
               <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
@@ -2393,25 +2397,25 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
 
       {/* Summary cards */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16, marginBottom: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TRUCK / OPERATIONAL</div>
-          <div style={{ fontSize: 18, color: "#f59e0b" }}>{fmt(truckTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Truck / Operational</div>
+          <div style={{ fontSize: 18, color: "var(--orange)" }}>{fmt(truckTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OVERHEAD</div>
-          <div style={{ fontSize: 18, color: "#ec4899" }}>{fmt(overheadTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Overhead</div>
+          <div style={{ fontSize: 18, color: "var(--pink)" }}>{fmt(overheadTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>DRIVER / ALLOWANCE</div>
-          <div style={{ fontSize: 18, color: "#a78bfa" }}>{fmt(driverTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Driver / Allowance</div>
+          <div style={{ fontSize: 18, color: "var(--purple)" }}>{fmt(driverTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>PETTY CASH TOP-UPS</div>
-          <div style={{ fontSize: 18, color: "#c8a86b" }}>{fmt(dateFiltered.filter(e => e.expenseType === "petty").reduce((s, e) => s + (Number(e.amount) || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Petty Cash Top-Ups</div>
+          <div style={{ fontSize: 18, color: "var(--gold)" }}>{fmt(dateFiltered.filter(e => e.expenseType === "petty").reduce((s, e) => s + (Number(e.amount) || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL EXPENSES</div>
-          <div style={{ fontSize: 18, color: "#f87171", fontWeight: 600 }}>{fmt(grandTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Total Expenses</div>
+          <div style={{ fontSize: 18, color: "var(--negative)", fontWeight: 600 }}>{fmt(grandTotal)}</div>
         </div>
       </div>
 
@@ -2424,58 +2428,58 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
       <>
       {/* Type toggle */}
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        <button onClick={() => switchType("truck")} style={{ background: expenseType === "truck" ? "#f59e0b" : "#1e2d3e", color: expenseType === "truck" ? "#0c1420" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "truck" ? "#f59e0b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("truck")} style={{ background: expenseType === "truck" ? "var(--orange)" : "var(--raised)", color: expenseType === "truck" ? "var(--page)" : "var(--muted)", border: `1px solid ${expenseType === "truck" ? "var(--orange)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Truck Expense
         </button>
-        <button onClick={() => switchType("overhead")} style={{ background: expenseType === "overhead" ? "#ec4899" : "#1e2d3e", color: expenseType === "overhead" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "overhead" ? "#ec4899" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("overhead")} style={{ background: expenseType === "overhead" ? "var(--pink)" : "var(--raised)", color: expenseType === "overhead" ? "#fff" : "var(--muted)", border: `1px solid ${expenseType === "overhead" ? "var(--pink)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Overhead Expense
         </button>
-        <button onClick={() => switchType("petty")} style={{ background: expenseType === "petty" ? "#c8a86b" : "#1e2d3e", color: expenseType === "petty" ? "#0c1420" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "petty" ? "#c8a86b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("petty")} style={{ background: expenseType === "petty" ? "var(--gold)" : "var(--raised)", color: expenseType === "petty" ? "var(--page)" : "var(--muted)", border: `1px solid ${expenseType === "petty" ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Petty Cash Top-Up
         </button>
-        <button onClick={() => switchType("driver")} style={{ background: expenseType === "driver" ? "rgba(13,30,48,0.8)" : "#1e2d3e", color: expenseType === "driver" ? "#c8a86b" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "driver" ? "#c8a86b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("driver")} style={{ background: expenseType === "driver" ? "rgba(13,30,48,0.8)" : "var(--raised)", color: expenseType === "driver" ? "var(--gold)" : "var(--muted)", border: `1px solid ${expenseType === "driver" ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Driver Costs
         </button>
       </div>
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>
           Add {expenseType === "truck" ? "Truck" : expenseType === "overhead" ? "Overhead" : expenseType === "driver" ? "Driver Cost" : "Petty Cash Top-Up"}
         </h3>
         {expenseType === "driver" ? (
-          <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 13, padding: "12px 0" }}>
+          <div style={{ color: "var(--muted)", fontSize: 13, padding: "12px 0" }}>
             Driver costs are recorded automatically when you import a monthly CSV. They cannot be added manually.
           </div>
         ) : (
         <>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>CATEGORY</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Category</label>
             <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
               {categories.map((c) => <option key={c}>{c}</option>)}
             </select>
           </div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label>
             <input placeholder={expenseType === "truck" ? "e.g. spare parts, fuel, repairs" : "e.g. Driver salary - month, Office rent"} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
           </div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="250000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="250000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
           {expenseType === "truck" ? (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TRUCK *</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>TRUCK *</label>
               <select value={form.truck} onChange={(e) => setForm({ ...form, truck: e.target.value })}>
                 {trucks.map((t) => <option key={t}>{t}</option>)}
               </select>
             </div>
           ) : expenseType === "overhead" ? (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>VENDOR / PAID TO</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Vendor / Paid To</label>
               <input placeholder="e.g. John Smith, PLN, Indihome" value={form.vendor} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
             </div>
           ) : (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>PETTY CASH HOLDER *</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>PETTY CASH HOLDER *</label>
               <select value={form.holderId} onChange={(e) => setForm({ ...form, holderId: e.target.value })}>
                 <option value="">— Select Holder —</option>
                 {pettyHolders.filter((h) => h.active).map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}
@@ -2483,7 +2487,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
             </div>
           )}
         </div>
-        <button onClick={addExpense} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
+        <button onClick={addExpense} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
           + Record {expenseType === "truck" ? "Truck" : expenseType === "overhead" ? "Overhead" : "Petty Cash"} Expense
         </button>
         </>
@@ -2492,19 +2496,19 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
       </>
       )}
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", textTransform: "uppercase", letterSpacing: 1 }}>All Expenses ({filtered.length})</h3>
+          <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>All Expenses ({filtered.length})</h3>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <div style={{ display: "flex", gap: 4, marginRight: 8 }}>
               {[{ key: "all", label: "All Sources" }, { key: "import", label: "From Import" }, { key: "manual", label: "Manual" }].map((f) => (
-                <button key={f.key} onClick={() => setSourceFilter(f.key)} style={{ background: sourceFilter === f.key ? "#c8a86b" : "transparent", color: sourceFilter === f.key ? "#fff" : "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
+                <button key={f.key} onClick={() => setSourceFilter(f.key)} style={{ background: sourceFilter === f.key ? "var(--gold)" : "transparent", color: sourceFilter === f.key ? "#fff" : "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
                   {f.label}
                 </button>
               ))}
             </div>
             {[{ key: "all", label: "All" }, { key: "truck", label: "Truck" }, { key: "overhead", label: "Overhead" }].map((f) => (
-              <button key={f.key} onClick={() => setFilter(f.key)} style={{ background: filter === f.key ? "#c8a86b" : "transparent", color: filter === f.key ? "#162030" : "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
+              <button key={f.key} onClick={() => setFilter(f.key)} style={{ background: filter === f.key ? "var(--gold)" : "transparent", color: filter === f.key ? "var(--panel)" : "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
                 {f.label}
               </button>
             ))}
@@ -2513,7 +2517,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 700 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "TYPE", "CATEGORY", "DESCRIPTION", "TRUCK / VENDOR / HOLDER", "AMOUNT", ""].map((h) => (
                 <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
@@ -2525,9 +2529,9 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
               if (isEditing) {
                 const isOverheadEdit = editForm.expenseType === "overhead";
                 const editCategories = isOverheadEdit ? OVERHEAD_CATEGORIES : TRUCK_CATEGORIES;
-                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "#e2e8f0" };
+                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "var(--ink)" };
                 return (
-                  <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                  <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                     <td style={{ padding: "6px 6px" }}><input type="date" value={editForm.date} onChange={(ev) => setEditForm({ ...editForm, date: ev.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}>
                       <select value={editForm.expenseType} onChange={(ev) => setEditForm({ ...editForm, expenseType: ev.target.value, category: ev.target.value === "overhead" ? "Salary" : "Fuel" })} style={inputStyle}>
@@ -2553,38 +2557,38 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                     </td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.amount} onChange={(ev) => setEditForm({ ...editForm, amount: ev.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(e.id)} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
-                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
+                      <button onClick={() => saveEdit(e.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
                 );
               }
               const isOverhead = e.expenseType === "overhead";
               return (
-                <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                   <td style={{ padding: "8px 8px" }}>
                     {(() => {
                       const isDriver = e.expenseType === "driver";
                       const isPetty = e.expenseType === "petty";
-                      const bg = isDriver ? "rgba(255,255,255,0.06)" : isPetty ? "rgba(200,168,107,0.13)" : isOverhead ? "#7C8B6722" : "rgba(255,255,255,0.06)";
-                      const col = isDriver ? "#0d1e30" : isPetty ? "#c8a86b" : isOverhead ? "rgba(255,255,255,0.45)" : "#0d1e30";
+                      const bg = isDriver ? "rgba(var(--ink-rgb),0.06)" : isPetty ? "rgba(200,168,107,0.13)" : isOverhead ? "#7C8B6722" : "rgba(var(--ink-rgb),0.06)";
+                      const col = isDriver ? "var(--nav)" : isPetty ? "var(--gold)" : isOverhead ? "var(--muted)" : "var(--nav)";
                       const label = isDriver ? "Driver" : isPetty ? "Petty Cash" : isOverhead ? "Overhead" : "Truck";
-                      return <span className="tag" style={{ background: bg, color: col, border: `1px solid ${col}44` }}>{label}</span>;
+                      return <span className="tag" style={{ background: bg, color: col, border: `1px solid color-mix(in srgb, ${col} 27%, transparent)` }}>{label}</span>;
                     })()}
                   </td>
                   <td style={{ padding: "8px 8px" }}>
-                    <span className="tag" style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "rgba(255,255,255,0.45)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44` }}>
+                    <span className="tag" style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44` }}>
                       {e.category}
                     </span>
                   </td>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{e.description}</td>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>
                     {e.expenseType === "petty"
-                      ? <span style={{ color: "#c8a86b" }}>{pettyHolders.find(h => h.id === e.holderId)?.name || "—"}</span>
-                      : isOverhead ? <span style={{ color: "rgba(255,255,255,0.45)" }}>{e.vendor || "—"}</span> : <span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{e.truck || "—"}</span>}
+                      ? <span style={{ color: "var(--gold)" }}>{pettyHolders.find(h => h.id === e.holderId)?.name || "—"}</span>
+                      : isOverhead ? <span style={{ color: "var(--muted)" }}>{e.vendor || "—"}</span> : <span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{e.truck || "—"}</span>}
                   </td>
-                  <td style={{ padding: "8px 8px", textAlign: "right", color: "#f87171", whiteSpace: "nowrap" }}>{fmt(e.amount)}</td>
+                  <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--negative)", whiteSpace: "nowrap" }}>{fmt(e.amount)}</td>
                   <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
                     {(() => {
                       const holder = pettyHolders.find(h => h.id === e.holderId);
@@ -2593,7 +2597,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                         return (
                           <button
                             onClick={() => setExpenses(expenses.map(x => x.id === e.id ? { ...x, holderId: "" } : x))}
-                            style={{ background: "rgba(200,168,107,0.13)", border: "1px solid rgba(200,168,107,0.4)", color: "#c8a86b", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
+                            style={{ background: "rgba(200,168,107,0.13)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--gold)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
                             title="Remove petty cash attribution"
                           >
                             {holder.name} ✓
@@ -2603,15 +2607,15 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                       return (
                         <button
                           onClick={() => { if (activeHolder) setExpenses(expenses.map(x => x.id === e.id ? { ...x, holderId: activeHolder.id } : x)); }}
-                          style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.12)", color: "rgba(255,255,255,0.25)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
+                          style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.12)", color: "var(--faint)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
                           title="Attribute to petty cash"
                         >
                           + Petty
                         </button>
                       );
                     })()}
-                    <button onClick={() => startEdit(e)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
-                    <button onClick={() => deleteExpense(e.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
+                    <button onClick={() => startEdit(e)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
+                    <button onClick={() => deleteExpense(e.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
                   </td>
                 </tr>
               );
@@ -2693,42 +2697,42 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>CASH LEDGER</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Cash Ledger</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "#fff", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Entry"}
         </button>
       </div>
 
       {/* All-time cash summary strip */}
-      <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", background:"#162030", borderRadius:8, border:"1px solid rgba(255,255,255,0.08)", overflow:"hidden", marginBottom: kasFilter !== 'all' ? 0 : 16 }}>
-        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)", borderBottom: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Cash In (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#34d399" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
+      <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", background:"var(--panel)", borderRadius:8, border:"1px solid rgba(var(--ink-rgb),0.08)", overflow:"hidden", marginBottom: kasFilter !== 'all' ? 0 : 16 }}>
+        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash In (All Time)</div>
+          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--positive)" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
-        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)", borderBottom: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Cash Out (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#f87171" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
+        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash Out (All Time)</div>
+          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--negative)" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
         <div style={{ flex:1, padding:"14px 18px", background:"rgba(200,168,107,0.06)" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Balance</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#c8a86b" }}>{fmt(kasBalance)}</div>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Balance</div>
+          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"var(--gold)" }}>{fmt(kasBalance)}</div>
         </div>
       </div>
       {kasFilter !== 'all' && (
-        <div style={{ background:"#1e2d3e", border:"1px solid rgba(255,255,255,0.08)", borderTop:"none", borderRadius:"0 0 8px 8px", padding:"8px 18px", marginBottom:16, fontSize:11, color:"rgba(255,255,255,0.45)", display:"flex", gap:20, flexWrap:"wrap" }}>
+        <div style={{ background:"var(--raised)", border:"1px solid rgba(var(--ink-rgb),0.08)", borderTop:"none", borderRadius:"0 0 8px 8px", padding:"8px 18px", marginBottom:16, fontSize:11, color:"var(--muted)", display:"flex", gap:20, flexWrap:"wrap" }}>
           <span>Period total:</span>
-          <span style={{ color:"#34d399" }}>Cash In {fmt(periodCashIn)}</span>
-          <span style={{ color:"rgba(255,255,255,0.3)" }}>·</span>
-          <span style={{ color:"#f87171" }}>Cash Out {fmt(periodCashOut)}</span>
-          <span style={{ color:"rgba(255,255,255,0.3)" }}>·</span>
-          <span style={{ color:"#c8a86b" }}>Net {fmt(periodCashIn - periodCashOut)}</span>
+          <span style={{ color:"var(--positive)" }}>Cash In {fmt(periodCashIn)}</span>
+          <span style={{ color:"var(--faint)" }}>·</span>
+          <span style={{ color:"var(--negative)" }}>Cash Out {fmt(periodCashOut)}</span>
+          <span style={{ color:"var(--faint)" }}>·</span>
+          <span style={{ color:"var(--gold)" }}>Net {fmt(periodCashIn - periodCashOut)}</span>
         </div>
       )}
 
       {/* Period Filter */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14, marginBottom: 16 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14, marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          <span style={{ fontSize: 11, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5, marginRight: 6 }}>Period:</span>
+          <span style={{ fontSize: 11, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5, marginRight: 6 }}>Period:</span>
           {[
             { key: "all",          label: "All Time" },
             { key: "this-month",   label: "This Month" },
@@ -2737,9 +2741,9 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
             { key: "custom",       label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => selectKasPeriod(p.key)} style={{
-              background: kasFilter === p.key ? "#c8a86b" : "#1e2d3e",
-              color: kasFilter === p.key ? "#162030" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${kasFilter === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: kasFilter === p.key ? "var(--gold)" : "var(--raised)",
+              color: kasFilter === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${kasFilter === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
             }}>
               {p.label}
@@ -2748,7 +2752,7 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
           {kasFilter === 'custom' && (
             <>
               <input type="date" value={kasFrom} onChange={(e) => { setKasFrom(e.target.value); setKasFilter("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
-              <span style={{ color: "rgba(255,255,255,0.45)" }}>→</span>
+              <span style={{ color: "var(--muted)" }}>→</span>
               <input type="date" value={kasTo} onChange={(e) => { setKasTo(e.target.value); setKasFilter("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
@@ -2757,32 +2761,32 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
 
       {/* Add Cash Entry Form — only when open */}
       {showAddForm && (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add Cash Entry</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add Cash Entry</h3>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TYPE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Type</label>
             <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
               <option value="in">Cash In</option>
               <option value="out">Cash Out</option>
             </select>
           </div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label><input placeholder="KAS IN / EXPENSE..." value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="3000000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label><input placeholder="KAS IN / EXPENSE..." value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="3000000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
         </div>
-        <button onClick={addKas} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
+        <button onClick={addKas} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
           + Add Entry
         </button>
       </div>
       )}
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Cash Ledger {kasFilter !== 'all' ? `(${filteredRows.length} entries in period)` : `(${rows.length} total)`}</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Cash Ledger {kasFilter !== 'all' ? `(${filteredRows.length} entries in period)` : `(${rows.length} total)`}</h3>
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 480 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "DESCRIPTION", "CASH IN", "CASH OUT", "BALANCE", ""].map((h) => (
                 <th key={h} style={{ textAlign: ["CASH IN", "CASH OUT", "BALANCE"].includes(h) ? "right" : "left", padding: "6px 8px" }}>{h}</th>
               ))}
@@ -2790,13 +2794,13 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
           </thead>
           <tbody>
             {filteredRows.map((k) => (
-              <tr key={k.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+              <tr key={k.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                 <td style={{ padding: "8px 8px" }}>{k.date}</td>
                 <td style={{ padding: "8px 8px" }}>{k.description}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#34d399" }}>{k.type === "in" ? fmt(k.amount) : "—"}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#f87171" }}>{k.type === "out" ? fmt(k.amount) : "—"}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#c8a86b" }}>{fmt(k.balance)}</td>
-                <td><button onClick={() => guardedDelete(`Delete cash entry: ${k.description}?`, () => { setKas(kas.filter((x) => x.id !== k.id)); logActivity("delete", "cash", k.description); showToast("Entry deleted"); })} style={{ background: "none", border: "none", color: "rgba(255,255,255,0.25)", fontSize: 14, padding: "2px 6px" }}>✕</button></td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--positive)" }}>{k.type === "in" ? fmt(k.amount) : "—"}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--negative)" }}>{k.type === "out" ? fmt(k.amount) : "—"}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--gold)" }}>{fmt(k.balance)}</td>
+                <td><button onClick={() => guardedDelete(`Delete cash entry: ${k.description}?`, () => { setKas(kas.filter((x) => x.id !== k.id)); logActivity("delete", "cash", k.description); showToast("Entry deleted"); })} style={{ background: "none", border: "none", color: "var(--faint)", fontSize: 14, padding: "2px 6px" }}>✕</button></td>
               </tr>
             ))}
           </tbody>
@@ -2930,8 +2934,8 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
 
   const [filterMonth, setFilterMonth] = useState("");
 
-  const iStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
-  const inputStyle = { background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", padding: "8px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
+  const iStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
+  const inputStyle = { background: "var(--raised)", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--ink)", padding: "8px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
 
   const currentHolder = activeHolder ? pettyHolders.find((h) => h.id === activeHolder) : null;
 
@@ -2940,16 +2944,16 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           {activeHolder && (
-            <button onClick={() => setActiveHolder(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.45)", padding: "5px 10px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+            <button onClick={() => setActiveHolder(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--muted)", padding: "5px 10px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
               ← Back
             </button>
           )}
-          <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>
+          <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>
             PETTY CASH {currentHolder ? `— ${currentHolder.name}` : ""}
           </h2>
         </div>
         {!activeHolder && (
-          <button onClick={() => setAddingHolder(!addingHolder)} style={{ background: addingHolder ? "rgba(255,255,255,0.25)" : "#c8a86b", color: addingHolder ? "rgba(255,255,255,0.45)" : "#162030", border: "none", padding: "8px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+          <button onClick={() => setAddingHolder(!addingHolder)} style={{ background: addingHolder ? "var(--faint)" : "var(--gold)", color: addingHolder ? "var(--muted)" : "var(--panel)", border: "none", padding: "8px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
             {addingHolder ? "✕ Cancel" : "+ Add Holder"}
           </button>
         )}
@@ -2960,19 +2964,19 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
         <>
           {/* Add holder form */}
           {addingHolder && (
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-              <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 14, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>New Petty Cash Holder</h3>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+              <h3 style={{ fontSize: 12, color: "var(--gold)", marginBottom: 14, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>New Petty Cash Holder</h3>
               <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 2fr", gap: 12 }}>
                 <div>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NAME *</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>NAME *</label>
                   <input placeholder="Holder name" value={newHolderForm.name} onChange={(e) => setNewHolderForm({ ...newHolderForm, name: e.target.value })} style={inputStyle} />
                 </div>
                 <div>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NOTES</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Notes</label>
                   <input placeholder="e.g. Handles daily operational expenses" value={newHolderForm.notes} onChange={(e) => setNewHolderForm({ ...newHolderForm, notes: e.target.value })} style={inputStyle} />
                 </div>
               </div>
-              <button onClick={addHolder} style={{ marginTop: 12, background: "#c8a86b", color: "#fff", border: "none", padding: "9px 22px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+              <button onClick={addHolder} style={{ marginTop: 12, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 22px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                 + Add Holder
               </button>
             </div>
@@ -2980,41 +2984,41 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
 
           {/* Summary cards */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 24 }}>
-            <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TOPPED UP</div>
-              <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(grandTopup)}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Topped Up</div>
+              <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(grandTopup)}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL OUTSTANDING BALANCE</div>
-              <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 600 }}>{fmt(grandBalance)}</div>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>across {pettyHolders.filter(h=>h.active).length} active holder{pettyHolders.filter(h=>h.active).length !== 1 ? "s" : ""}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Outstanding Balance</div>
+              <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 600 }}>{fmt(grandBalance)}</div>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>across {pettyHolders.filter(h=>h.active).length} active holder{pettyHolders.filter(h=>h.active).length !== 1 ? "s" : ""}</div>
             </div>
           </div>
 
           {/* Holder cards */}
           {/* Unassigned imported expenses */}
           {unassignedExpenses.length > 0 && (
-            <div style={{ background: "rgba(245,158,11,0.06)", border: "1px solid #f59e0b66", borderRadius: 8, padding: 16, marginBottom: 16 }}>
+            <div style={{ background: "rgba(245,158,11,0.06)", border: "1px solid color-mix(in srgb, var(--orange) 40%, transparent)", borderRadius: 8, padding: 16, marginBottom: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                 <div>
-                  <div style={{ fontSize: 12, color: "#f59e0b", fontWeight: 700 }}>⚠ {unassignedExpenses.length} Unassigned Expense{unassignedExpenses.length !== 1 ? "s" : ""}</div>
-                  <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>These were imported but could not be auto-assigned (multiple active holders). Assign them to a holder below.</div>
+                  <div style={{ fontSize: 12, color: "var(--orange)", fontWeight: 700 }}>⚠ {unassignedExpenses.length} Unassigned Expense{unassignedExpenses.length !== 1 ? "s" : ""}</div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>These were imported but could not be auto-assigned (multiple active holders). Assign them to a holder below.</div>
                 </div>
-                <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 700 }}>{fmt(unassignedExpenses.reduce((s,e) => s + (Number(e.amount) || 0), 0))}</div>
+                <div style={{ fontSize: 14, color: "var(--orange)", fontWeight: 700 }}>{fmt(unassignedExpenses.reduce((s,e) => s + (Number(e.amount) || 0), 0))}</div>
               </div>
               <div style={{ maxHeight: 160, overflowY: "auto" }}>
                 {unassignedExpenses.map((e) => (
-                  <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid rgba(255,255,255,0.08)", fontSize: 12 }}>
-                    <span style={{ color: "rgba(255,255,255,0.45)" }}>{e.date} · {e.description}</span>
+                  <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 12 }}>
+                    <span style={{ color: "var(--muted)" }}>{e.date} · {e.description}</span>
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "#f59e0b" }}>{fmt(e.amount)}</span>
+                      <span style={{ color: "var(--orange)" }}>{fmt(e.amount)}</span>
                       <select
                         value=""
                         onChange={(ev) => {
                           if (!ev.target.value) return;
                           setExpenses(expenses.map((x) => x.id === e.id ? { ...x, holderId: ev.target.value } : x));
                         }}
-                        style={{ background: "#1e2d3e", border: "1px solid #f59e0b66", color: "#f59e0b", padding: "3px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit" }}
+                        style={{ background: "var(--raised)", border: "1px solid color-mix(in srgb, var(--orange) 40%, transparent)", color: "var(--orange)", padding: "3px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit" }}
                       >
                         <option value="">Assign to…</option>
                         {pettyHolders.filter((h) => h.active).map((h) => (
@@ -3032,7 +3036,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                     setExpenses(expenses.map((e) => e.holderId === "unassigned" ? { ...e, holderId: firstHolder.id } : e));
                     showToast(`All assigned to ${firstHolder.name}`);
                   }}
-                  style={{ marginTop: 10, background: "#f59e0b", color: "#fff", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  style={{ marginTop: 10, background: "var(--orange)", color: "#fff", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
                 >
                   Assign all to {pettyHolders.filter((h) => h.active)[0]?.name}
                 </button>
@@ -3041,7 +3045,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
           )}
 
           {pettyHolders.length === 0 ? (
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "rgba(255,255,255,0.45)" }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "var(--muted)" }}>
               <div style={{ fontSize: 32, marginBottom: 12 }}>👛</div>
               <div style={{ fontSize: 14, marginBottom: 6 }}>No petty cash holders yet</div>
               <div style={{ fontSize: 12 }}>Click "+ Add Holder" to get started</div>
@@ -3052,75 +3056,75 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                 const { totalTopup, spending, balance, topups } = getHolderStats(h);
                 const isEditing = editHolderId === h.id;
                 return (
-                  <div key={h.id} style={{ background: "#162030", border: `1px solid ${h.active ? "rgba(255,255,255,0.08)" : "#1e2d3e"}`, borderRadius: 8, padding: 20, opacity: h.active ? 1 : 0.55 }}>
+                  <div key={h.id} style={{ background: "var(--panel)", border: `1px solid ${h.active ? "rgba(var(--ink-rgb),0.08)" : "var(--raised)"}`, borderRadius: 8, padding: 20, opacity: h.active ? 1 : 0.55 }}>
                     <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", justifyContent: "space-between", alignItems: isMobile ? "stretch" : "start", marginBottom: 14, gap: isMobile ? 10 : 0 }}>
                       <div style={{ flex: 1 }}>
                         {isEditing ? (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                             <input value={editHolderForm.name} onChange={(e) => setEditHolderForm({ ...editHolderForm, name: e.target.value })} style={{ ...iStyle, fontSize: 14, fontWeight: 700, width: 140 }} />
                             <input value={editHolderForm.notes} onChange={(e) => setEditHolderForm({ ...editHolderForm, notes: e.target.value })} style={{ ...iStyle, flex: 1, minWidth: 120 }} placeholder="Notes" />
-                            <button onClick={saveEditHolder} style={{ background: "#34d399", border: "none", color: "#fff", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
-                            <button onClick={() => setEditHolderId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "4px 10px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditHolder} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                            <button onClick={() => setEditHolderId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "4px 10px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>✕</button>
                           </div>
                         ) : (
                           <>
-                            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", fontWeight: 700 }}>{h.name}</div>
-                            {h.notes && <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>{h.notes}</div>}
+                            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "var(--gold)", fontWeight: 700 }}>{h.name}</div>
+                            {h.notes && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{h.notes}</div>}
                           </>
                         )}
                       </div>
                       {!isEditing && (
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 10, background: h.active ? "rgba(52,211,153,0.1)" : "#6b728022", color: h.active ? "#34d399" : "rgba(255,255,255,0.45)", border: `1px solid ${h.active ? "#4A643C44" : "#6b728044"}`, padding: "2px 8px", borderRadius: 3 }}>
+                          <span style={{ fontSize: 10, background: h.active ? "rgba(52,211,153,0.1)" : "#6b728022", color: h.active ? "var(--positive)" : "var(--muted)", border: `1px solid ${h.active ? "#4A643C44" : "#6b728044"}`, padding: "2px 8px", borderRadius: 3 }}>
                             {h.active ? "ACTIVE" : "INACTIVE"}
                           </span>
-                          <button onClick={() => setActiveHolder(h.id)} style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>
+                          <button onClick={() => setActiveHolder(h.id)} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>
                             View Details →
                           </button>
-                          <button onClick={() => { setEditHolderId(h.id); setEditHolderForm({ name: h.name, notes: h.notes || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>Edit</button>
-                          {h.active && <button onClick={() => deactivateHolder(h.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Deactivate">⊗</button>}
-                          {!h.active && <button onClick={() => setPettyHolders(pettyHolders.map((x) => x.id === h.id ? { ...x, active: true } : x))} style={{ background: "transparent", border: "1px solid rgba(52,211,153,0.25)", color: "#34d399", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Reactivate">↺</button>}
+                          <button onClick={() => { setEditHolderId(h.id); setEditHolderForm({ name: h.name, notes: h.notes || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>Edit</button>
+                          {h.active && <button onClick={() => deactivateHolder(h.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Deactivate">⊗</button>}
+                          {!h.active && <button onClick={() => setPettyHolders(pettyHolders.map((x) => x.id === h.id ? { ...x, active: true } : x))} style={{ background: "transparent", border: "1px solid rgba(52,211,153,0.25)", color: "var(--positive)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Reactivate">↺</button>}
                           <button onClick={() => deleteHolder(h.id)} style={{ background: "transparent", border: "1px solid #ef444488", color: "#ef444488", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Delete permanently">Del</button>
                         </div>
                       )}
                     </div>
 
                     {/* Stats row */}
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 12, background: "#0c1420", borderRadius: 6, padding: 12 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 12, background: "var(--page)", borderRadius: 6, padding: 12 }}>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL TOPPED UP</div>
-                        <div style={{ fontSize: 15, color: "#60a5fa", fontWeight: 600 }}>{fmt(totalTopup)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>{topups.length} disbursement{topups.length !== 1 ? "s" : ""}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Total Topped Up</div>
+                        <div style={{ fontSize: 15, color: "var(--blue)", fontWeight: 600 }}>{fmt(totalTopup)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>{topups.length} disbursement{topups.length !== 1 ? "s" : ""}</div>
                       </div>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>REPORTED SPENDING</div>
-                        <div style={{ fontSize: 15, color: "#f87171", fontWeight: 600 }}>{fmt(spending)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>from expense log</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Reported Spending</div>
+                        <div style={{ fontSize: 15, color: "var(--negative)", fontWeight: 600 }}>{fmt(spending)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>from expense log</div>
                       </div>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>BALANCE OUTSTANDING</div>
-                        <div style={{ fontSize: 15, color: balance > 0 ? "#c8a86b" : "#34d399", fontWeight: 600 }}>{fmt(balance)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>{balance > 0 ? "still with holder" : "fully accounted"}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Balance Outstanding</div>
+                        <div style={{ fontSize: 15, color: balance > 0 ? "var(--gold)" : "var(--positive)", fontWeight: 600 }}>{fmt(balance)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>{balance > 0 ? "still with holder" : "fully accounted"}</div>
                       </div>
                     </div>
 
                     {/* OPT 3 — Quick Top-Up inline */}
                     {h.active && (
-                    <div style={{ borderTop:"1px solid rgba(255,255,255,0.07)", marginTop:10, paddingTop:10 }}>
-                      <div style={{ fontSize:9, fontWeight:700, color:"rgba(255,255,255,0.3)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:7 }}>Quick Top-Up</div>
+                    <div style={{ borderTop:"1px solid rgba(var(--ink-rgb),0.07)", marginTop:10, paddingTop:10 }}>
+                      <div style={{ fontSize:9, fontWeight:700, color:"var(--faint)", textTransform:"none", letterSpacing:"1px", marginBottom:7 }}>Quick Top-Up</div>
                       <div style={{ display:"flex", gap:6, alignItems:"flex-end" }}>
                         <div style={{ flex:1 }}>
                           <input
                             type="number" placeholder="Amount (Rp)"
                             id={`quick-topup-amt-${h.id}`}
-                            style={{ width:"100%", padding:"5px 8px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:4, fontSize:11, color:"#e2e8f0", fontFamily:"inherit" }}
+                            style={{ width:"100%", padding:"5px 8px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:4, fontSize:11, color:"var(--ink)", fontFamily:"inherit" }}
                           />
                         </div>
                         <div style={{ flex:1 }}>
                           <input
                             type="text" placeholder="Note (optional)"
                             id={`quick-topup-note-${h.id}`}
-                            style={{ width:"100%", padding:"5px 8px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:4, fontSize:11, color:"#e2e8f0", fontFamily:"inherit" }}
+                            style={{ width:"100%", padding:"5px 8px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:4, fontSize:11, color:"var(--ink)", fontFamily:"inherit" }}
                           />
                         </div>
                         <button
@@ -3137,7 +3141,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                             if (document.getElementById(`quick-topup-note-${h.id}`)) document.getElementById(`quick-topup-note-${h.id}`).value = "";
                             showToast(`Top-up recorded for ${h.name}!`);
                           }}
-                          style={{ background:"#c8a86b", border:"none", color:"#fff", padding:"6px 12px", borderRadius:4, fontSize:11, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap", fontFamily:"inherit" }}
+                          style={{ background:"var(--gold)", border:"none", color:"var(--on-accent)", padding:"6px 12px", borderRadius:4, fontSize:11, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap", fontFamily:"inherit" }}
                         >
                           + Top Up
                         </button>
@@ -3170,56 +3174,56 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
           <div>
             {/* Summary */}
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12, marginBottom: 20 }}>
-              <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TOPPED UP</div>
-                <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(totalTopup)}</div>
+              <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Topped Up</div>
+                <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(totalTopup)}</div>
               </div>
-              <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REPORTED SPENDING</div>
-                <div style={{ fontSize: 18, color: "#f87171", fontWeight: 600 }}>{fmt(spending)}</div>
+              <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Reported Spending</div>
+                <div style={{ fontSize: 18, color: "var(--negative)", fontWeight: 600 }}>{fmt(spending)}</div>
               </div>
-              <div style={{ background: "#162030", border: `1px solid ${balance > 0 ? "#A3915944" : "#4A643C44"}`, borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>BALANCE OUTSTANDING</div>
-                <div style={{ fontSize: 18, color: balance > 0 ? "#c8a86b" : "#34d399", fontWeight: 700 }}>{fmt(balance)}</div>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>{balance > 0 ? `${currentHolder.name} still holds this amount` : "Fully accounted ✓"}</div>
+              <div style={{ background: "var(--panel)", border: `1px solid ${balance > 0 ? "#A3915944" : "#4A643C44"}`, borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Balance Outstanding</div>
+                <div style={{ fontSize: 18, color: balance > 0 ? "var(--gold)" : "var(--positive)", fontWeight: 700 }}>{fmt(balance)}</div>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>{balance > 0 ? `${currentHolder.name} still holds this amount` : "Fully accounted ✓"}</div>
               </div>
             </div>
 
             {/* Top-up history */}
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 16 }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-                <h3 style={{ fontSize: 12, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <h3 style={{ fontSize: 12, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Top-up History ({topups.length})
                 </h3>
               </div>
 
               {/* Add top-up */}
-              <div style={{ background: "#0c1420", borderRadius: 6, padding: 14, marginBottom: 14 }}>
-                <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Record a new top-up for {currentHolder.name}</div>
+              <div style={{ background: "var(--page)", borderRadius: 6, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>Record a new top-up for {currentHolder.name}</div>
                 <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr auto", gap: 10, alignItems: "end" }}>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>DATE</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Date</label>
                     <input type="date" value={topupForm.date} onChange={(e) => setTopupForm({ ...topupForm, date: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
                     <input type="number" placeholder="3000000" value={topupForm.amount} onChange={(e) => setTopupForm({ ...topupForm, amount: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>NOTE</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Note</label>
                     <input placeholder="e.g. Operating cash May (3)" value={topupForm.note} onChange={(e) => setTopupForm({ ...topupForm, note: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
-                  <button onClick={() => { setTopupForm({ ...topupForm, holderId: currentHolder.id }); addTopup(); }} style={{ background: "#c8a86b", border: "none", color: "#fff", padding: "7px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>+ Top Up</button>
+                  <button onClick={() => { setTopupForm({ ...topupForm, holderId: currentHolder.id }); addTopup(); }} style={{ background: "var(--gold)", border: "none", color: "var(--on-accent)", padding: "7px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>+ Top Up</button>
                 </div>
               </div>
 
               {topups.length === 0 ? (
-                <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "10px 0" }}>No top-ups yet.</div>
+                <div style={{ color: "var(--muted)", fontSize: 12, padding: "10px 0" }}>No top-ups yet.</div>
               ) : (
                 <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                   <thead>
-                    <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                    <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                       {["DATE", "NOTE", "AMOUNT", ""].map((h) => (
                         <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                       ))}
@@ -3229,33 +3233,33 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                     {topups.slice().sort((a, b) => b.date.localeCompare(a.date)).map((t) => {
                       const isEdit = editTopupId === t.id;
                       if (isEdit) return (
-                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                           <td style={{ padding: "5px 6px" }}><input type="date" value={editTopupForm.date} onChange={(e) => setEditTopupForm({ ...editTopupForm, date: e.target.value })} style={iStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input value={editTopupForm.note} onChange={(e) => setEditTopupForm({ ...editTopupForm, note: e.target.value })} style={iStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editTopupForm.amount} onChange={(e) => setEditTopupForm({ ...editTopupForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                           <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditTopup} style={{ background: "#34d399", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
-                            <button onClick={() => setEditTopupId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditTopup} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
+                            <button onClick={() => setEditTopupId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
                       );
                       return (
-                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                           <td style={{ padding: "7px 8px" }}>{t.date}</td>
-                          <td style={{ padding: "7px 8px", color: "rgba(255,255,255,0.45)" }}>{t.note || "—"}</td>
-                          <td style={{ padding: "7px 8px", textAlign: "right", color: "#60a5fa", fontWeight: 600 }}>{fmt(t.amount)}</td>
+                          <td style={{ padding: "7px 8px", color: "var(--muted)" }}>{t.note || "—"}</td>
+                          <td style={{ padding: "7px 8px", textAlign: "right", color: "var(--blue)", fontWeight: 600 }}>{fmt(t.amount)}</td>
                           <td style={{ padding: "7px 4px", whiteSpace: "nowrap" }}>
-                            <button onClick={() => { setEditTopupId(t.id); setEditTopupForm({ date: t.date, amount: t.amount, note: t.note || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                            <button onClick={() => deleteTopup(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                            <button onClick={() => { setEditTopupId(t.id); setEditTopupForm({ date: t.date, amount: t.amount, note: t.note || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                            <button onClick={() => deleteTopup(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                   <tfoot>
-                    <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                      <td colSpan={2} style={{ padding: "6px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Total</td>
-                      <td style={{ padding: "6px 8px", textAlign: "right", color: "#60a5fa", fontWeight: 700 }}>{fmt(totalTopup)}</td>
+                    <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                      <td colSpan={2} style={{ padding: "6px 8px", fontSize: 11, color: "var(--muted)" }}>Total</td>
+                      <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--blue)", fontWeight: 700 }}>{fmt(totalTopup)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -3265,41 +3269,41 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
             </div>
 
             {/* Reported spending — split by type with month filter */}
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
               {/* Header + filter */}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 10 }}>
-                <h3 style={{ fontSize: 12, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <h3 style={{ fontSize: 12, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Reported Spending ({holderExpenses.length} entries total)
                 </h3>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Filter by month:</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)" }}>Filter by month:</label>
                   <input type="month" value={filterMonth} onChange={e => setFilterMonth(e.target.value)}
-                    style={{ fontSize: 12, padding: "4px 8px", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, background: "#1e2d3e", color: "#e2e8f0", fontFamily: "inherit" }} />
-                  {filterMonth && <button onClick={() => setFilterMonth("")} style={{ fontSize: 11, color: "rgba(255,255,255,0.25)", background: "transparent", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 3, padding: "3px 8px", cursor: "pointer" }}>Clear</button>}
+                    style={{ fontSize: 12, padding: "4px 8px", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 4, background: "var(--raised)", color: "var(--ink)", fontFamily: "inherit" }} />
+                  {filterMonth && <button onClick={() => setFilterMonth("")} style={{ fontSize: 11, color: "var(--faint)", background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 3, padding: "3px 8px", cursor: "pointer" }}>Clear</button>}
                 </div>
               </div>
 
               {holderExpenses.length === 0 ? (
-                <div style={{ background: "#0c1420", borderRadius: 6, padding: 16, fontSize: 12, color: "rgba(255,255,255,0.45)", lineHeight: 1.7 }}>
+                <div style={{ background: "var(--page)", borderRadius: 6, padding: 16, fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
                   <div style={{ marginBottom: 6 }}>No spending reported yet for {currentHolder.name}.</div>
                   <div>Spending is recorded when you import a monthly CSV or manually add an expense tagged to this holder.</div>
                 </div>
               ) : (
                 <>
                   {filtered.length === 0 && (
-                    <div style={{ fontSize: 12, color: "rgba(255,255,255,0.25)", padding: "10px 0" }}>No entries for this month.</div>
+                    <div style={{ fontSize: 12, color: "var(--faint)", padding: "10px 0" }}>No entries for this month.</div>
                   )}
 
                   {/* Section 1 — Trip Driver Costs */}
                   {driverExp.length > 0 && (
                     <div style={{ marginBottom: 20 }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#e2e8f0", textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid rgba(255,255,255,0.06)" }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink)", textTransform: "none", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid rgba(var(--ink-rgb),0.06)" }}>
                         Trip Driver Costs — Allowances &amp; Misc
                       </div>
                       <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                         <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                          <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                             {["DATE", "DESCRIPTION", "TRUCK", "AMOUNT"].map(h => (
                               <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                             ))}
@@ -3307,18 +3311,18 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                         </thead>
                         <tbody>
                           {driverExp.map(e => (
-                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                               <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                               <td style={{ padding: "6px 8px" }}>{e.description}</td>
-                              <td style={{ padding: "6px 8px", color: "#c8a86b", fontSize: 11 }}>{e.truck || "—"}</td>
-                              <td style={{ padding: "6px 8px", textAlign: "right", color: "#f87171" }}>{fmt(e.amount)}</td>
+                              <td style={{ padding: "6px 8px", color: "var(--gold)", fontSize: 11 }}>{e.truck || "—"}</td>
+                              <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--negative)" }}>{fmt(e.amount)}</td>
                             </tr>
                           ))}
                         </tbody>
                         <tfoot>
-                          <tr style={{ borderTop: "1px solid rgba(255,255,255,0.08)", background: "#1e2d3e" }}>
-                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)", fontWeight: 600 }}>Subtotal — Trip Costs</td>
-                            <td style={{ padding: "5px 8px", textAlign: "right", color: "#f87171", fontWeight: 700 }}>{fmt(driverTotal)}</td>
+                          <tr style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.08)", background: "var(--raised)" }}>
+                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "var(--muted)", fontWeight: 600 }}>Subtotal — Trip Costs</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right", color: "var(--negative)", fontWeight: 700 }}>{fmt(driverTotal)}</td>
                           </tr>
                         </tfoot>
                       </table>
@@ -3329,13 +3333,13 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                   {/* Section 2 — Pengeluaran Tambahan */}
                   {otherExp.length > 0 && (
                     <div style={{ marginBottom: 20 }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#c8a86b", textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid #A3915922" }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--gold)", textTransform: "none", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid #A3915922" }}>
                         Additional Expenses — Operational &amp; Misc
                       </div>
                       <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                         <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                          <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                             {["DATE", "DESCRIPTION", "CATEGORY", "AMOUNT"].map(h => (
                               <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                             ))}
@@ -3343,22 +3347,22 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                         </thead>
                         <tbody>
                           {otherExp.map(e => (
-                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                               <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                               <td style={{ padding: "6px 8px" }}>{e.description}</td>
                               <td style={{ padding: "6px 8px" }}>
-                                <span style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "rgba(255,255,255,0.45)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44`, fontSize: 10, padding: "2px 6px", borderRadius: 3 }}>
+                                <span style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44`, fontSize: 10, padding: "2px 6px", borderRadius: 3 }}>
                                   {e.category}
                                 </span>
                               </td>
-                              <td style={{ padding: "6px 8px", textAlign: "right", color: "#f87171" }}>{fmt(e.amount)}</td>
+                              <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--negative)" }}>{fmt(e.amount)}</td>
                             </tr>
                           ))}
                         </tbody>
                         <tfoot>
-                          <tr style={{ borderTop: "1px solid rgba(255,255,255,0.08)", background: "#1e2d3e" }}>
-                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)", fontWeight: 600 }}>Subtotal — Pengeluaran Tambahan</td>
-                            <td style={{ padding: "5px 8px", textAlign: "right", color: "#f87171", fontWeight: 700 }}>{fmt(otherTotal)}</td>
+                          <tr style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.08)", background: "var(--raised)" }}>
+                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "var(--muted)", fontWeight: 600 }}>Subtotal — Pengeluaran Tambahan</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right", color: "var(--negative)", fontWeight: 700 }}>{fmt(otherTotal)}</td>
                           </tr>
                         </tfoot>
                       </table>
@@ -3369,11 +3373,11 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                   {/* Grand total */}
                   {filtered.length > 0 && (
                     <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <div style={{ background: "#0d1e30", borderRadius: 6, padding: "10px 20px", display: "flex", gap: 32, alignItems: "center" }}>
-                        <span style={{ fontSize: 11, color: "rgba(255,255,255,0.6)", textTransform: "uppercase", letterSpacing: 1 }}>
+                      <div style={{ background: "var(--nav)", borderRadius: 6, padding: "10px 20px", display: "flex", gap: 32, alignItems: "center" }}>
+                        <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>
                           {filterMonth ? `Total ${filterMonth}` : "Grand Total"}
                         </span>
-                        <span style={{ fontSize: 16, color: "#f87171", fontWeight: 700 }}>{fmt(filteredTotal)}</span>
+                        <span style={{ fontSize: 16, color: "var(--negative)", fontWeight: 700 }}>{fmt(filteredTotal)}</span>
                       </div>
                     </div>
                   )}
@@ -3538,32 +3542,32 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
     showToast("Truck & contract added!");
   };
 
-  const inputStyle = { background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", padding: "7px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
-  const editInputStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
+  const inputStyle = { background: "var(--raised)", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--ink)", padding: "7px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
+  const editInputStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>CAPITAL & FLEET</h2>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Capital & Fleet</h2>
         {activeSection === "fleet" && (
-          <button onClick={() => setAddingTruck(!addingTruck)} style={{ background: addingTruck ? "rgba(255,255,255,0.25)" : "#c8a86b", color: addingTruck ? "rgba(255,255,255,0.45)" : "#162030", border: "none", padding: "9px 18px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+          <button onClick={() => setAddingTruck(!addingTruck)} style={{ background: addingTruck ? "var(--faint)" : "var(--gold)", color: addingTruck ? "var(--muted)" : "var(--panel)", border: "none", padding: "9px 18px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
             {addingTruck ? "✕ Cancel" : "+ Add Truck"}
           </button>
         )}
       </div>
 
       {/* Section tabs */}
-      <div style={{ display: "flex", gap: 0, marginBottom: 24, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+      <div style={{ display: "flex", gap: 0, marginBottom: 24, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
         {[
           { key: "fleet", label: "Fleet & Loans", sub: `${loans.length} truck${loans.length !== 1 ? "s" : ""}` },
           { key: "capital", label: "Capital Injections", sub: `${capital.length} entr${capital.length !== 1 ? "ies" : "y"}` },
         ].map((s) => (
           <button key={s.key} onClick={() => setActiveSection(s.key)} style={{
-            background: "transparent", border: "none", borderBottom: activeSection === s.key ? "2px solid #c8a86b" : "2px solid transparent",
-            color: activeSection === s.key ? "#c8a86b" : "rgba(255,255,255,0.45)", padding: "10px 20px", fontSize: 13, fontWeight: 600,
+            background: "transparent", border: "none", borderBottom: activeSection === s.key ? "2px solid var(--gold)" : "2px solid transparent",
+            color: activeSection === s.key ? "var(--gold)" : "var(--muted)", padding: "10px 20px", fontSize: 13, fontWeight: 600,
             cursor: "pointer", marginBottom: -1, fontFamily: "inherit",
           }}>
-            {s.label} <span style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginLeft: 6 }}>({s.sub})</span>
+            {s.label} <span style={{ fontSize: 11, color: "var(--muted)", marginLeft: 6 }}>({s.sub})</span>
           </button>
         ))}
       </div>
@@ -3572,55 +3576,55 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
         <div>
           {/* Capital summary */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14, marginBottom: 20 }}>
-            <div style={{ background: "#162030", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL OWNER CAPITAL</div>
-              <div style={{ fontSize: 18, color: "#34d399", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Owner Capital</div>
+              <div style={{ fontSize: 18, color: "var(--positive)", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OTHER LOANS RECEIVED</div>
-              <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "loan").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Other Loans Received</div>
+              <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "loan").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL INJECTED</div>
-              <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 600 }}>{fmt(totalCapitalInjected)}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Injected</div>
+              <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 600 }}>{fmt(totalCapitalInjected)}</div>
             </div>
           </div>
 
           {/* Add capital form */}
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add Capital Entry</h3>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add Capital Entry</h3>
             <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-              <button onClick={() => setCapForm({ ...capForm, type: "capital" })} style={{ background: capForm.type === "capital" ? "#34d399" : "#1e2d3e", color: capForm.type === "capital" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${capForm.type === "capital" ? "#34d399" : "rgba(255,255,255,0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+              <button onClick={() => setCapForm({ ...capForm, type: "capital" })} style={{ background: capForm.type === "capital" ? "var(--positive)" : "var(--raised)", color: capForm.type === "capital" ? "#fff" : "var(--muted)", border: `1px solid ${capForm.type === "capital" ? "var(--positive)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                 💰 Owner Capital (Modal Sendiri)
               </button>
-              <button onClick={() => setCapForm({ ...capForm, type: "loan" })} style={{ background: capForm.type === "loan" ? "#60a5fa" : "#1e2d3e", color: capForm.type === "loan" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${capForm.type === "loan" ? "#60a5fa" : "rgba(255,255,255,0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+              <button onClick={() => setCapForm({ ...capForm, type: "loan" })} style={{ background: capForm.type === "loan" ? "var(--blue)" : "var(--raised)", color: capForm.type === "loan" ? "#fff" : "var(--muted)", border: `1px solid ${capForm.type === "loan" ? "var(--blue)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                 🏦 Loan / Other Financing
               </button>
             </div>
-            <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.05)", borderRadius: 4, padding: 10, fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 14 }}>
+            <div style={{ background: "var(--page)", border: "1px solid rgba(var(--ink-rgb),0.05)", borderRadius: 4, padding: 10, fontSize: 11, color: "var(--muted)", marginBottom: 14 }}>
               {capForm.type === "capital" ? "Money you or other owners put into the business. Does not need to be repaid." : "Money from a bank or lender (not a truck installment). For truck loans, use the Fleet tab."}
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={capForm.date} onChange={(e) => setCapForm({ ...capForm, date: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>{capForm.type === "capital" ? "FROM (OWNER NAME) *" : "LENDER *"}</label><input placeholder={capForm.type === "capital" ? "e.g. Sintawati" : "e.g. Bank BCA"} value={capForm.source} onChange={(e) => setCapForm({ ...capForm, source: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION</label><input placeholder="e.g. Initial capital, working capital" value={capForm.description} onChange={(e) => setCapForm({ ...capForm, description: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="500000000" value={capForm.amount} onChange={(e) => setCapForm({ ...capForm, amount: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={capForm.date} onChange={(e) => setCapForm({ ...capForm, date: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>{capForm.type === "capital" ? "FROM (OWNER NAME) *" : "LENDER *"}</label><input placeholder={capForm.type === "capital" ? "e.g. Sintawati" : "e.g. Bank BCA"} value={capForm.source} onChange={(e) => setCapForm({ ...capForm, source: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Description</label><input placeholder="e.g. Initial capital, working capital" value={capForm.description} onChange={(e) => setCapForm({ ...capForm, description: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="500000000" value={capForm.amount} onChange={(e) => setCapForm({ ...capForm, amount: e.target.value })} /></div>
             </div>
-            <button onClick={addCapital} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+            <button onClick={addCapital} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
               + Record {capForm.type === "capital" ? "Capital" : "Loan"}
             </button>
           </div>
 
           {/* Capital table */}
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>All Capital & Financing Entries ({capital.length})</h3>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>All Capital & Financing Entries ({capital.length})</h3>
             {capital.length === 0 ? (
-              <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 13, textAlign: "center", padding: 30 }}>No entries yet.</div>
+              <div style={{ color: "var(--muted)", fontSize: 13, textAlign: "center", padding: 30 }}>No entries yet.</div>
             ) : (
               <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 480 }}>
                 <thead>
-                  <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                  <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                     {["DATE", "TYPE", "FROM / LENDER", "DESCRIPTION", "AMOUNT", ""].map((h) => (
                       <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "6px 8px" }}>{h}</th>
                     ))}
@@ -3629,9 +3633,9 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                 <tbody>
                   {[...capital].sort((a, b) => a.date.localeCompare(b.date)).map((c) => {
                     const isEditing = editCapId === c.id;
-                    const iStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "4px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit", width: "100%" };
+                    const iStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "4px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit", width: "100%" };
                     if (isEditing) return (
-                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                         <td style={{ padding: "5px 6px" }}><input type="date" value={editCapForm.date} onChange={(e) => setEditCapForm({ ...editCapForm, date: e.target.value })} style={iStyle} /></td>
                         <td style={{ padding: "5px 6px" }}>
                           <select value={editCapForm.type} onChange={(e) => setEditCapForm({ ...editCapForm, type: e.target.value })} style={iStyle}>
@@ -3643,34 +3647,34 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                         <td style={{ padding: "5px 6px" }}><input value={editCapForm.description} onChange={(e) => setEditCapForm({ ...editCapForm, description: e.target.value })} style={iStyle} /></td>
                         <td style={{ padding: "5px 6px" }}><input type="number" value={editCapForm.amount} onChange={(e) => setEditCapForm({ ...editCapForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                         <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                          <button onClick={saveEditCap} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
-                          <button onClick={() => setEditCapId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>✕</button>
+                          <button onClick={saveEditCap} style={{ background: "var(--positive)", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                          <button onClick={() => setEditCapId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>✕</button>
                         </td>
                       </tr>
                     );
                     return (
-                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                         <td style={{ padding: "8px 8px" }}>{c.date}</td>
                         <td style={{ padding: "8px 8px" }}>
-                          <span className="tag" style={{ background: c.type === "capital" ? "rgba(52,211,153,0.1)" : "rgba(255,255,255,0.06)", color: c.type === "capital" ? "#34d399" : "#0d1e30", border: `1px solid ${c.type === "capital" ? "#4A643C44" : "#1B3F6044"}` }}>
+                          <span className="tag" style={{ background: c.type === "capital" ? "rgba(52,211,153,0.1)" : "rgba(var(--ink-rgb),0.06)", color: c.type === "capital" ? "var(--positive)" : "var(--nav)", border: `1px solid ${c.type === "capital" ? "#4A643C44" : "#1B3F6044"}` }}>
                             {c.type === "capital" ? "Capital" : "Loan"}
                           </span>
                         </td>
-                        <td style={{ padding: "8px 8px", color: "#c8a86b" }}>{c.source}</td>
-                        <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)" }}>{c.description}</td>
-                        <td style={{ padding: "8px 8px", textAlign: "right", color: c.type === "capital" ? "#34d399" : "#60a5fa", fontWeight: 600 }}>{fmt(c.amount)}</td>
+                        <td style={{ padding: "8px 8px", color: "var(--gold)" }}>{c.source}</td>
+                        <td style={{ padding: "8px 8px", color: "var(--muted)" }}>{c.description}</td>
+                        <td style={{ padding: "8px 8px", textAlign: "right", color: c.type === "capital" ? "var(--positive)" : "var(--blue)", fontWeight: 600 }}>{fmt(c.amount)}</td>
                         <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
-                          <button onClick={() => { setEditCapId(c.id); setEditCapForm({ ...c }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                          <button onClick={() => deleteCapital(c.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                          <button onClick={() => { setEditCapId(c.id); setEditCapForm({ ...c }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                          <button onClick={() => deleteCapital(c.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
                 <tfoot>
-                  <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                    <td colSpan={4} style={{ padding: "8px 8px", fontSize: 12, color: "rgba(255,255,255,0.45)" }}>Total</td>
-                    <td style={{ padding: "8px 8px", textAlign: "right", color: "#c8a86b", fontWeight: 700, fontSize: 13 }}>{fmt(capital.reduce((s, c) => s + (Number(c.amount) || 0), 0))}</td>
+                  <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <td colSpan={4} style={{ padding: "8px 8px", fontSize: 12, color: "var(--muted)" }}>Total</td>
+                    <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--gold)", fontWeight: 700, fontSize: 13 }}>{fmt(capital.reduce((s, c) => s + (Number(c.amount) || 0), 0))}</td>
                     <td></td>
                   </tr>
                 </tfoot>
@@ -3686,8 +3690,8 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
       {/* Add New Truck Form */}
       {addingTruck && (
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
-          <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 14, textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700 }}>New Truck & Contract</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+          <h3 style={{ fontSize: 12, color: "var(--gold)", marginBottom: 14, textTransform: "none", letterSpacing: 0.5, fontWeight: 700 }}>New Truck & Contract</h3>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
             {[
               ["PLATE NUMBER *", "nopol", "text", "e.g. B9674UEJ"],
@@ -3700,16 +3704,16 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
               ["LENDER / DEALER", "lender", "text", "e.g. Arthadina Langgeng"],
             ].map(([label, key, type, ph]) => (
               <div key={key}>
-                <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>{label}</label>
+                <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 4 }}>{label}</label>
                 <input type={type} placeholder={ph} value={newTruckForm[key]} onChange={(e) => setNewTruckForm({ ...newTruckForm, [key]: e.target.value })} style={inputStyle} />
               </div>
             ))}
             <div style={{ gridColumn: "1 / -1" }}>
-              <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NOTES</label>
+              <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 4 }}>Notes</label>
               <input placeholder="Any additional notes about this truck or contract" value={newTruckForm.notes} onChange={(e) => setNewTruckForm({ ...newTruckForm, notes: e.target.value })} style={inputStyle} />
             </div>
           </div>
-          <button onClick={addTruck} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+          <button onClick={addTruck} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
             + Add Truck & Contract
           </button>
         </div>
@@ -3717,25 +3721,25 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
       {/* Fleet Summary */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 24 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TRUCKS</div>
-          <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{loans.length}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Trucks</div>
+          <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loans.length}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL FLEET VALUE</div>
-          <div style={{ fontSize: 16, color: "#34d399" }}>{fmt(loans.reduce((s, l) => s + (l.vehicleValue || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Fleet Value</div>
+          <div style={{ fontSize: 16, color: "var(--positive)" }}>{fmt(loans.reduce((s, l) => s + (l.vehicleValue || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL PAID SO FAR</div>
-          <div style={{ fontSize: 16, color: "#60a5fa" }}>{fmt(loanPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Paid So Far</div>
+          <div style={{ fontSize: 16, color: "var(--blue)" }}>{fmt(loanPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>MONTHLY OBLIGATIONS</div>
-          <div style={{ fontSize: 16, color: "#ec4899" }}>{fmt(loans.reduce((s, l) => s + (l.monthlyPayment || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Monthly Obligations</div>
+          <div style={{ fontSize: 16, color: "var(--pink)" }}>{fmt(loans.reduce((s, l) => s + (l.monthlyPayment || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REMAINING BALANCE</div>
-          <div style={{ fontSize: 16, color: "#f87171" }}>{fmt(loans.reduce((s, l) => {
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Remaining Balance</div>
+          <div style={{ fontSize: 16, color: "var(--negative)" }}>{fmt(loans.reduce((s, l) => {
             const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((a, p) => a + p.amount, 0);
             return s + Math.max(0, (l.vehicleValue || l.principal) - paid);
           }, 0))}</div>
@@ -3749,19 +3753,19 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
         const isEditingContract = editLoanId === loan.id;
 
         return (
-          <div key={loan.id} style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: 24, marginBottom: 20 }}>
+          <div key={loan.id} style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 10, padding: 24, marginBottom: 20 }}>
             {/* Truck Header */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 18 }}>
               <div>
-                <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
-                <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>Lender: <span style={{ color: "rgba(255,255,255,0.45)" }}>{loan.lender || "—"}</span></div>
+                <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>Lender: <span style={{ color: "var(--muted)" }}>{loan.lender || "—"}</span></div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <span style={{ background: "rgba(52,211,153,0.1)", color: "#34d399", border: "1px solid rgba(52,211,153,0.25)", padding: "3px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600 }}>
+                <span style={{ background: "rgba(52,211,153,0.1)", color: "var(--positive)", border: "1px solid rgba(52,211,153,0.25)", padding: "3px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600 }}>
                   ACTIVE
                 </span>
                 {!isEditingContract && (
-                  <button onClick={() => startEditLoan(loan)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "4px 10px", borderRadius: 3, cursor: "pointer" }}>
+                  <button onClick={() => startEditLoan(loan)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "4px 10px", borderRadius: 3, cursor: "pointer" }}>
                     Edit Contract
                   </button>
                 )}
@@ -3770,15 +3774,15 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
             {/* Contract Details — view or edit mode */}
             {isEditingContract ? (
-              <div style={{ background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
-                <div style={{ fontSize: 12, color: "#c8a86b", marginBottom: 12, fontWeight: 600 }}>Editing Contract</div>
+              <div style={{ background: "var(--raised)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
+                <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 12, fontWeight: 600 }}>Editing Contract</div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
                   {[
                     ["Purpose / Name", "purpose"], ["Lender", "lender"], ["Vehicle Value (Rp)", "vehicleValue"],
                     ["Monthly Payment (Rp)", "monthlyPayment"], ["Term (Months)", "termMonths"], ["Start Date", "startDate"],
                   ].map(([label, key]) => (
                     <div key={key}>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>{label}</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>{label}</label>
                       <input
                         type={["vehicleValue","monthlyPayment","termMonths"].includes(key) ? "number" : key === "startDate" ? "date" : "text"}
                         value={editLoanForm[key] || ""}
@@ -3788,17 +3792,17 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                     </div>
                   ))}
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Notes</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Notes</label>
                     <input value={editLoanForm.notes || ""} onChange={(e) => setEditLoanForm({ ...editLoanForm, notes: e.target.value })} style={editInputStyle} />
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                  <button onClick={saveEditLoan} style={{ background: "#34d399", border: "none", color: "#fff", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
-                  <button onClick={cancelEditLoan} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "7px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>Cancel</button>
+                  <button onClick={saveEditLoan} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
+                  <button onClick={cancelEditLoan} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "7px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>Cancel</button>
                 </div>
               </div>
             ) : (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, marginBottom: 16, background: "#0c1420", borderRadius: 6, padding: 14 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, marginBottom: 16, background: "var(--page)", borderRadius: 6, padding: 14 }}>
                 {[
                   ["Vehicle Value", fmt(loan.vehicleValue || loan.principal)],
                   ["Monthly Payment", fmt(loan.monthlyPayment)],
@@ -3810,14 +3814,14 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                   ["Remaining", fmt(stats.remaining)],
                 ].map(([label, val]) => (
                   <div key={label}>
-                    <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>{label}</div>
-                    <div style={{ fontSize: 13, color: label === "Remaining" ? "#f87171" : label === "Total Paid" ? "#34d399" : "#e2e8f0" }}>{val}</div>
+                    <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>{label}</div>
+                    <div style={{ fontSize: 13, color: label === "Remaining" ? "var(--negative)" : label === "Total Paid" ? "var(--positive)" : "var(--ink)" }}>{val}</div>
                   </div>
                 ))}
                 {loan.notes && (
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>NOTES</div>
-                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{loan.notes}</div>
+                    <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>Notes</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)" }}>{loan.notes}</div>
                   </div>
                 )}
               </div>
@@ -3825,24 +3829,24 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
             {/* Progress Bar */}
             <div style={{ marginBottom: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 6 }}>
-                <span style={{ color: "#34d399" }}>{stats.pct.toFixed(1)}% paid</span>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>
+                <span style={{ color: "var(--positive)" }}>{stats.pct.toFixed(1)}% paid</span>
                 <span>{fmt(stats.totalPaid)} / {fmt(loan.vehicleValue || loan.principal)}</span>
               </div>
-              <div style={{ background: "rgba(255,255,255,0.08)", borderRadius: 4, height: 10, overflow: "hidden" }}>
-                <div style={{ width: `${stats.pct}%`, background: stats.pct >= 100 ? "#34d399" : "#c8a86b", height: 10, borderRadius: 4, transition: "width .5s" }} />
+              <div style={{ background: "rgba(var(--ink-rgb),0.08)", borderRadius: 4, height: 10, overflow: "hidden" }}>
+                <div style={{ width: `${stats.pct}%`, background: stats.pct >= 100 ? "var(--positive)" : "var(--gold)", height: 10, borderRadius: 4, transition: "width .5s" }} />
               </div>
             </div>
 
             {/* Payment History */}
-            <div style={{ background: "#0c1420", borderRadius: 6, padding: 14 }}>
+            <div style={{ background: "var(--page)", borderRadius: 6, padding: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <div style={{ fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <div style={{ fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Payment History ({stats.payments.length})
                 </div>
                 <button
                   onClick={() => { setAddPayLoanId(addPayLoanId === loan.id ? null : loan.id); setNewPay({ date: today(), amount: String(loan.monthlyPayment || ""), note: "" }); }}
-                  style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
                 >
                   + Add Payment
                 </button>
@@ -3850,36 +3854,36 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
               {/* Add payment inline form */}
               {addPayLoanId === loan.id && (
-                <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.2)", borderRadius: 4, padding: 12, marginBottom: 10 }}>
+                <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.2)", borderRadius: 4, padding: 12, marginBottom: 10 }}>
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr auto", gap: 8, alignItems: "end" }}>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>DATE</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Date</label>
                       <input type="date" value={newPay.date} onChange={(e) => setNewPay({ ...newPay, date: e.target.value })} style={editInputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
                       <input type="number" value={newPay.amount} onChange={(e) => setNewPay({ ...newPay, amount: e.target.value })} style={editInputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>NOTE</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Note</label>
                       <input placeholder="e.g. Installment #2" value={newPay.note} onChange={(e) => setNewPay({ ...newPay, note: e.target.value })} style={editInputStyle} />
                     </div>
-                    <button onClick={() => addPayment(loan.id)} style={{ background: "#34d399", border: "none", color: "#fff", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
+                    <button onClick={() => addPayment(loan.id)} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
                   </div>
                 </div>
               )}
 
               {stats.payments.length === 0 ? (
-                <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "10px 0" }}>No payments recorded yet.</div>
+                <div style={{ color: "var(--muted)", fontSize: 12, padding: "10px 0" }}>No payments recorded yet.</div>
               ) : (
                 <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 360 }}>
                   <thead>
-                    <tr style={{ color: "rgba(255,255,255,0.25)" }}>
+                    <tr style={{ color: "var(--faint)" }}>
                       <th style={{ textAlign: "left", padding: "5px 6px" }}>#</th>
-                      <th style={{ textAlign: "left", padding: "5px 6px" }}>DATE</th>
-                      <th style={{ textAlign: "left", padding: "5px 6px" }}>NOTE</th>
-                      <th style={{ textAlign: "right", padding: "5px 6px" }}>AMOUNT</th>
+                      <th style={{ textAlign: "left", padding: "5px 6px" }}>Date</th>
+                      <th style={{ textAlign: "left", padding: "5px 6px" }}>Note</th>
+                      <th style={{ textAlign: "right", padding: "5px 6px" }}>Amount</th>
                       <th style={{ padding: "5px 6px" }}></th>
                     </tr>
                   </thead>
@@ -3887,35 +3891,35 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                     {stats.payments.map((p, idx) => {
                       const isEditingPay = editPayId === p.id;
                       if (isEditingPay) return (
-                        <tr key={p.id} style={{ borderTop: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
-                          <td style={{ padding: "5px 6px", color: "rgba(255,255,255,0.45)" }}>{idx + 1}</td>
+                        <tr key={p.id} style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
+                          <td style={{ padding: "5px 6px", color: "var(--muted)" }}>{idx + 1}</td>
                           <td style={{ padding: "5px 6px" }}><input type="date" value={editPayForm.date} onChange={(e) => setEditPayForm({ ...editPayForm, date: e.target.value })} style={{ ...editInputStyle, width: 130 }} /></td>
                           <td style={{ padding: "5px 6px" }}><input value={editPayForm.note} onChange={(e) => setEditPayForm({ ...editPayForm, note: e.target.value })} style={editInputStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editPayForm.amount} onChange={(e) => setEditPayForm({ ...editPayForm, amount: e.target.value })} style={{ ...editInputStyle, textAlign: "right", width: 120 }} /></td>
                           <td style={{ padding: "5px 6px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditPay} style={{ background: "#34d399", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
-                            <button onClick={cancelEditPay} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditPay} style={{ background: "var(--positive)", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
+                            <button onClick={cancelEditPay} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
                       );
                       return (
-                        <tr key={p.id} style={{ borderTop: "1px solid rgba(255,255,255,0.05)" }}>
-                          <td style={{ padding: "6px 6px", color: "rgba(255,255,255,0.45)" }}>{idx + 1}</td>
+                        <tr key={p.id} style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                          <td style={{ padding: "6px 6px", color: "var(--muted)" }}>{idx + 1}</td>
                           <td style={{ padding: "6px 6px" }}>{p.date}</td>
-                          <td style={{ padding: "6px 6px", color: "rgba(255,255,255,0.45)" }}>{p.note || "—"}</td>
-                          <td style={{ padding: "6px 6px", textAlign: "right", color: "#34d399", fontWeight: 600 }}>{fmt(p.amount)}</td>
+                          <td style={{ padding: "6px 6px", color: "var(--muted)" }}>{p.note || "—"}</td>
+                          <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--positive)", fontWeight: 600 }}>{fmt(p.amount)}</td>
                           <td style={{ padding: "6px 6px", whiteSpace: "nowrap" }}>
-                            <button onClick={() => startEditPay(p)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                            <button onClick={() => deletePay(p.id, loan.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                            <button onClick={() => startEditPay(p)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                            <button onClick={() => deletePay(p.id, loan.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                   <tfoot>
-                    <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                      <td colSpan={3} style={{ padding: "6px 6px", fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Total paid</td>
-                      <td style={{ padding: "6px 6px", textAlign: "right", color: "#34d399", fontWeight: 700 }}>{fmt(stats.totalPaid)}</td>
+                    <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                      <td colSpan={3} style={{ padding: "6px 6px", fontSize: 11, color: "var(--muted)" }}>Total paid</td>
+                      <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--positive)", fontWeight: 700 }}>{fmt(stats.totalPaid)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -3928,7 +3932,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
       })}
 
       {loans.length === 0 && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "rgba(255,255,255,0.45)" }}>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "var(--muted)" }}>
           <div style={{ fontSize: 32, marginBottom: 12 }}>🚚</div>
           <div style={{ fontSize: 14, marginBottom: 8 }}>No trucks added yet</div>
           <div style={{ fontSize: 12 }}>Click "+ Add Truck" to register your first truck and contract</div>
@@ -4029,15 +4033,15 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   // ── Metric config ─────────────────────────────────────────────────────────
   const METRIC_CONFIG = [
-    { key: "gpPct",    label: "Gross Profit %",    color: "#34d399", unit: "%", ideal: "> 30%",  good: v => v >= 30,  yAxisId: "left" },
-    { key: "opPct",    label: "Fleet Operating Margin %", color: "#60a5fa", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
-    { key: "netPct",   label: "Recorded Margin %",       color: "#a78bfa", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
-    { key: "opexPct",  label: "OpEx / Revenue %",   color: "#f59e0b", unit: "%", ideal: "< 50%",  good: v => v <= 50, yAxisId: "left" },
+    { key: "gpPct",    label: "Gross Profit %",    color: "var(--positive)", unit: "%", ideal: "> 30%",  good: v => v >= 30,  yAxisId: "left" },
+    { key: "opPct",    label: "Fleet Operating Margin %", color: "var(--blue)", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
+    { key: "netPct",   label: "Recorded Margin %",       color: "var(--purple)", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
+    { key: "opexPct",  label: "OpEx / Revenue %",   color: "var(--orange)", unit: "%", ideal: "< 50%",  good: v => v <= 50, yAxisId: "left" },
   ];
 
   const ABS_METRIC_CONFIG = [
-    { key: "netRevenue",     label: "Invoiced Revenue (M)",    color: "#60a5fa", unit: "M" },
-    { key: "grossProfitAbs", label: "Gross Profit (M)",   color: "#34d399", unit: "M" },
+    { key: "netRevenue",     label: "Invoiced Revenue (M)",    color: "var(--blue)", unit: "M" },
+    { key: "grossProfitAbs", label: "Gross Profit (M)",   color: "var(--positive)", unit: "M" },
   ];
 
   const toggleAbsMetric = (key) => {
@@ -4053,7 +4057,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "> 30%",
       good: v => v >= 30,
-      color: "#34d399",
+      color: "var(--positive)",
       desc: "Revenue kept after paying drivers & direct trip costs",
       formula: "Gross Profit / Revenue",
     },
@@ -4063,7 +4067,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "> 20%",
       good: v => v >= 20,
-      color: "#60a5fa",
+      color: "var(--blue)",
       desc: "Profit after truck operating expenses",
       formula: "(GP − Truck Ops) / Revenue",
     },
@@ -4073,7 +4077,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "> 15%",
       good: v => v >= 15,
-      color: "#a78bfa",
+      color: "var(--purple)",
       desc: "Recorded revenue less recorded trip, fleet and overhead costs",
       formula: "Net Profit / Revenue",
     },
@@ -4083,7 +4087,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "< 60%",
       good: v => v <= 60,
-      color: "#ec4899",
+      color: "var(--pink)",
       desc: "Direct trip costs as % of revenue",
       formula: "Trip Costs / Revenue",
     },
@@ -4093,7 +4097,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "< 50%",
       good: v => v <= 50,
-      color: "#f87171",
+      color: "var(--negative)",
       desc: "How much of your assets are financed by debt",
       formula: "Total Debt / Total Assets",
       cumulative: true,
@@ -4104,7 +4108,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "< 200%",
       good: v => v <= 200,
-      color: "#f59e0b",
+      color: "var(--orange)",
       desc: "Leverage — how much debt vs owner's equity",
       formula: "Total Debt / Equity",
       cumulative: true,
@@ -4126,7 +4130,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "Rp",
       ideal: "maximise",
       good: () => true,
-      color: "#c8a86b",
+      color: "var(--gold)",
       desc: "Average invoiced amount per delivery",
       formula: "Total Revenue / # Trips",
     },
@@ -4136,7 +4140,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "Rp",
       ideal: "maximise",
       good: v => v > 0,
-      color: "#34d399",
+      color: "var(--positive)",
       desc: "Recorded profit per trip",
       formula: "Net Profit / # Trips",
     },
@@ -4155,13 +4159,13 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
     );
   };
 
-  const COLORS = { "#34d399": "#34d399", "#60a5fa": "#60a5fa", "#a78bfa": "#a78bfa", "#f59e0b": "#f59e0b" };
+  const COLORS = { "var(--positive)": "var(--positive)", "var(--blue)": "var(--blue)", "var(--purple)": "var(--purple)", "var(--orange)": "var(--orange)" };
 
   const CustomTooltip = ({ active, payload, label }) => {
     if (!active || !payload?.length) return null;
     return (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: "10px 14px", fontSize: 11 }}>
-        <div style={{ color: "#c8a86b", fontWeight: 700, marginBottom: 6 }}>{label}</div>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 6, padding: "10px 14px", fontSize: 11 }}>
+        <div style={{ color: "var(--gold)", fontWeight: 700, marginBottom: 6 }}>{label}</div>
         {payload.map((p, i) => {
           const isAbs = ABS_METRIC_CONFIG.some(m => m.key === p.dataKey);
           const displayVal = p.value == null ? "N/A" : isAbs ? `${p.value?.toFixed(2)}M` : `${p.value?.toFixed(1)}%`;
@@ -4177,13 +4181,13 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   return (
     <div style={{ marginBottom: 24 }}>
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
               Business Metrics
             </h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>Ratios for {periodLabel} · Formal balance-sheet ratios unavailable until reconciled</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>Ratios for {periodLabel} · Formal balance-sheet ratios unavailable until reconciled</div>
           </div>
         </div>
 
@@ -4193,35 +4197,35 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
             const val = m.value;
             const isGood = val !== null && !isNaN(val) && m.good(val);
             const na = val === null || !Number.isFinite(val);
-            const statusColor = na ? "rgba(255,255,255,0.45)" : isGood ? "#34d399" : "#f87171";
+            const statusColor = na ? "var(--muted)" : isGood ? "var(--positive)" : "var(--negative)";
             return (
-              <div key={m.label} style={{ background: "#0c1420", border: `1px solid ${statusColor}33`, borderRadius: 8, padding: 16, position: "relative" }}>
+              <div key={m.label} style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${statusColor} 20%, transparent)`, borderRadius: 8, padding: 16, position: "relative" }}>
                 {m.cumulative && (
-                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "rgba(255,255,255,0.45)", background: "#1e2d3e", padding: "1px 5px", borderRadius: 2 }}>Unverified</div>
+                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "var(--muted)", background: "var(--raised)", padding: "1px 5px", borderRadius: 2 }}>Unverified</div>
                 )}
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5 }}>{m.label}</div>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 6, textTransform: "none", letterSpacing: 0.5 }}>{m.label}</div>
                 <div style={{ fontSize: 22, fontWeight: 700, color: statusColor, marginBottom: 4 }}>
                   {na ? "—" : fmtVal(val, m.unit)}
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>Management target: {m.ideal}</span>
+                  <span style={{ fontSize: 10, color: "var(--muted)" }}>Management target: {m.ideal}</span>
                   {!na && (
-                    <span style={{ fontSize: 10, background: statusColor + "22", color: statusColor, padding: "1px 6px", borderRadius: 3, fontWeight: 600 }}>
+                    <span style={{ fontSize: 10, background: "color-mix(in srgb, " + statusColor + " 13%, transparent)", color: statusColor, padding: "1px 6px", borderRadius: 3, fontWeight: 600 }}>
                       {isGood ? "✓ Good" : "⚠ Review"}
                     </span>
                   )}
                 </div>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>{m.desc}</div>
-                <div style={{ fontSize: 9, color: "rgba(255,255,255,0.25)", fontFamily: "monospace" }}>{m.formula}</div>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>{m.desc}</div>
+                <div style={{ fontSize: 9, color: "var(--faint)", fontFamily: "monospace" }}>{m.formula}</div>
               </div>
             );
           })}
         </div>
 
         {/* Trend Chart */}
-        <div style={{ background: "#0c1420", borderRadius: 6, padding: 16 }}>
+        <div style={{ background: "var(--page)", borderRadius: 6, padding: 16 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-            <div style={{ fontSize: 12, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>
+            <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>
               Margin Trends Over Time
             </div>
             <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
@@ -4229,9 +4233,9 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
               <div style={{ display: "flex", gap: 4 }}>
                 {["weekly", "monthly", "quarterly", "yearly"].map((g) => (
                   <button key={g} onClick={() => setChartGranularity(g)} style={{
-                    background: chartGranularity === g ? "#c8a86b" : "transparent",
-                    color: chartGranularity === g ? "#0c1420" : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${chartGranularity === g ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+                    background: chartGranularity === g ? "var(--gold)" : "transparent",
+                    color: chartGranularity === g ? "var(--page)" : "var(--muted)",
+                    border: `1px solid ${chartGranularity === g ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600, cursor: "pointer", textTransform: "capitalize",
                   }}>
                     {g === "weekly" ? "Wk" : g === "monthly" ? "Mo" : g === "quarterly" ? "Qtr" : "Yr"}
@@ -4242,20 +4246,20 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {METRIC_CONFIG.map((m) => (
                   <button key={m.key} onClick={() => toggleMetric(m.key)} style={{
-                    background: activeMetrics.includes(m.key) ? m.color + "22" : "transparent",
-                    color: activeMetrics.includes(m.key) ? m.color : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${activeMetrics.includes(m.key) ? m.color + "66" : "rgba(255,255,255,0.12)"}`,
+                    background: activeMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 13%, transparent)" : "transparent",
+                    color: activeMetrics.includes(m.key) ? m.color : "var(--muted)",
+                    border: `1px solid ${activeMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 40%, transparent)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: activeMetrics.includes(m.key) ? 600 : 400,
                   }}>
                     {m.label}
                   </button>
                 ))}
-                <span style={{ color: "rgba(255,255,255,0.2)", fontSize: 11, padding: "4px 2px" }}>|</span>
+                <span style={{ color: "rgba(var(--ink-rgb),0.2)", fontSize: 11, padding: "4px 2px" }}>|</span>
                 {ABS_METRIC_CONFIG.map((m) => (
                   <button key={m.key} onClick={() => toggleAbsMetric(m.key)} style={{
-                    background: activeAbsMetrics.includes(m.key) ? m.color + "22" : "transparent",
-                    color: activeAbsMetrics.includes(m.key) ? m.color : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${activeAbsMetrics.includes(m.key) ? m.color + "66" : "rgba(255,255,255,0.12)"}`,
+                    background: activeAbsMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 13%, transparent)" : "transparent",
+                    color: activeAbsMetrics.includes(m.key) ? m.color : "var(--muted)",
+                    border: `1px solid ${activeAbsMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 40%, transparent)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: activeAbsMetrics.includes(m.key) ? 600 : 400,
                   }}>
                     {m.label}
@@ -4266,27 +4270,27 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
           </div>
 
           {timeSeries.length < 2 ? (
-            <div style={{ textAlign: "center", color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "40px 0" }}>
+            <div style={{ textAlign: "center", color: "var(--muted)", fontSize: 12, padding: "40px 0" }}>
               Not enough data to draw a trend yet — import more months to see trends.
             </div>
           ) : (
             <>
               {activeAbsMetrics.length > 0 && (
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.3)", marginBottom: 4, textAlign: "right" }}>
+                <div style={{ fontSize: 10, color: "var(--faint)", marginBottom: 4, textAlign: "right" }}>
                   Left axis: % · Right axis: millions (Rp)
                 </div>
               )}
               <ResponsiveContainer width="100%" height={280}>
                 <LineChart data={timeSeries} margin={{ top: 5, right: activeAbsMetrics.length > 0 ? 50 : 20, bottom: 5, left: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e2d3e" />
-                  <XAxis dataKey="period" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} />
-                  <YAxis yAxisId="left" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} unit="%" domain={["auto", "auto"]} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--raised)" />
+                  <XAxis dataKey="period" tick={{ fill: "var(--muted)", fontSize: 10 }} />
+                  <YAxis yAxisId="left" tick={{ fill: "var(--muted)", fontSize: 10 }} unit="%" domain={["auto", "auto"]} />
                   {activeAbsMetrics.length > 0 && (
-                    <YAxis yAxisId="right" orientation="right" tick={{ fill: "rgba(255,255,255,0.3)", fontSize: 10 }} unit="M" domain={["auto", "auto"]} />
+                    <YAxis yAxisId="right" orientation="right" tick={{ fill: "var(--faint)", fontSize: 10 }} unit="M" domain={["auto", "auto"]} />
                   )}
                   <Tooltip content={<CustomTooltip />} />
-                  <Legend wrapperStyle={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }} />
-                  <ReferenceLine yAxisId="left" y={0} stroke="rgba(255,255,255,0.25)" strokeDasharray="4 2" />
+                  <Legend wrapperStyle={{ fontSize: 11, color: "var(--muted)" }} />
+                  <ReferenceLine yAxisId="left" y={0} stroke="var(--faint)" strokeDasharray="4 2" />
                   {METRIC_CONFIG.filter(m => activeMetrics.includes(m.key)).map((m) => (
                     <Line
                       key={m.key}
@@ -4321,12 +4325,12 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
           {/* Revenue vs Cost bars */}
           <div style={{ marginTop: 24 }}>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Invoiced Revenue vs Costs (Rp)</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>Invoiced Revenue vs Costs (Rp)</div>
             <ResponsiveContainer width="100%" height={200}>
               <BarChart data={timeSeries} margin={{ top: 0, right: 20, bottom: 0, left: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e2d3e" />
-                <XAxis dataKey="period" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} />
-                <YAxis tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} tickFormatter={(v) => v >= 1000000 ? `${(v/1000000).toFixed(1)}M` : `${(v/1000).toFixed(0)}K`} />
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--raised)" />
+                <XAxis dataKey="period" tick={{ fill: "var(--muted)", fontSize: 10 }} />
+                <YAxis tick={{ fill: "var(--muted)", fontSize: 10 }} tickFormatter={(v) => v >= 1000000 ? `${(v/1000000).toFixed(1)}M` : `${(v/1000).toFixed(0)}K`} />
                 <Tooltip
                   formatter={(v, name, props) => {
                     const row = props?.payload || {};
@@ -4336,15 +4340,15 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
                     }
                     return [fmt(v), name];
                   }}
-                  contentStyle={{ background: "#0d1e30", border: "1px solid rgba(255,255,255,0.08)", fontSize: 11 }}
+                  contentStyle={{ background: "var(--nav)", border: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 11 }}
                 />
-                <Legend wrapperStyle={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }} />
-                <Bar dataKey="revenue"      name="Invoiced Revenue"  fill="#34d399" radius={[3,3,0,0]} />
-                <Bar dataKey="grossProfit"  name="Gross Profit" fill="#60a5fa" radius={[3,3,0,0]} />
-                <Bar dataKey="cogs"         name="Trip Costs"   fill="#f87171" radius={[3,3,0,0]} />
-                <Bar dataKey="truckOps"     name="Truck Ops"    fill="#f59e0b" radius={[3,3,0,0]} />
-                <Bar dataKey="overhead"     name="Overhead"     fill="#ec4899" radius={[3,3,0,0]} />
-                <Bar dataKey="netProfit"    name="Net Profit"   fill="#a78bfa" radius={[3,3,0,0]} />
+                <Legend wrapperStyle={{ fontSize: 11, color: "var(--muted)" }} />
+                <Bar dataKey="revenue"      name="Invoiced Revenue"  fill="var(--positive)" radius={[3,3,0,0]} />
+                <Bar dataKey="grossProfit"  name="Gross Profit" fill="var(--blue)" radius={[3,3,0,0]} />
+                <Bar dataKey="cogs"         name="Trip Costs"   fill="var(--negative)" radius={[3,3,0,0]} />
+                <Bar dataKey="truckOps"     name="Truck Ops"    fill="var(--orange)" radius={[3,3,0,0]} />
+                <Bar dataKey="overhead"     name="Overhead"     fill="var(--pink)" radius={[3,3,0,0]} />
+                <Bar dataKey="netProfit"    name="Net Profit"   fill="var(--purple)" radius={[3,3,0,0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -4560,31 +4564,31 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     XLSX.writeFile(wb, `KinKin_Full_Reports_${fileLabel}.xlsx`);
   };
 
-  const Section = ({ title, rows, total, totalLabel = "TOTAL", color = "#34d399" }) => (
+  const Section = ({ title, rows, total, totalLabel = "TOTAL", color = "var(--positive)" }) => (
     <div style={{ marginBottom: 8 }}>
-      <div style={{ fontSize: 11, color: "#c8a86b", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)", paddingBottom: 4, fontWeight: 600 }}>{title}</div>
+      <div style={{ fontSize: 11, color: "var(--gold)", marginBottom: 6, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)", paddingBottom: 4, fontWeight: 600 }}>{title}</div>
       {rows.map(([label, amt], i) => (
-        <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: 13, color: "rgba(255,255,255,0.45)" }}>
+        <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: 13, color: "var(--muted)" }}>
           <span>{label}</span><span>{fmt(amt)}</span>
         </div>
       ))}
-      <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", fontSize: 13, fontWeight: 600, color, borderTop: "1px solid rgba(255,255,255,0.08)", marginTop: 4 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", fontSize: 13, fontWeight: 600, color, borderTop: "1px solid rgba(var(--ink-rgb),0.08)", marginTop: 4 }}>
         <span>{totalLabel}</span><span>{fmt(total)}</span>
       </div>
     </div>
   );
 
   const ReportCard = ({ title, description, buildFn, downloadFn }) => (
-    <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+    <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <div style={{ fontSize: 14, color: "#c8a86b", fontWeight: 700, fontFamily: "'Montserrat', sans-serif", marginBottom: 4 }}>{title}</div>
-        <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{description}</div>
+        <div style={{ fontSize: 14, color: "var(--gold)", fontWeight: 700, fontFamily: "'Montserrat', sans-serif", marginBottom: 4 }}>{title}</div>
+        <div style={{ fontSize: 11, color: "var(--muted)" }}>{description}</div>
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
-        <button onClick={() => openPreview(title, "", "#c8a86b", buildFn, downloadFn)} style={{ flex: 1, background: "rgba(255,255,255,0.06)", color: "#e2e8f0", border: "1px solid rgba(255,255,255,0.12)", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
+        <button onClick={() => openPreview(title, "", "var(--gold)", buildFn, downloadFn)} style={{ flex: 1, background: "rgba(var(--ink-rgb),0.06)", color: "var(--ink)", border: "1px solid rgba(var(--ink-rgb),0.12)", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
           Preview
         </button>
-        <button onClick={downloadFn} style={{ flex: 1, background: "#c8a86b", color: "#0c1420", border: "none", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
+        <button onClick={downloadFn} style={{ flex: 1, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
           Download
         </button>
       </div>
@@ -4603,19 +4607,19 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
     return (
       <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.88)", zIndex: 1200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
-        <div style={{ background: "#0c1420", border: `1px solid ${color}88`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
+        <div style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${color} 53%, transparent)`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
 
           {/* Modal header */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div>
-              <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{title}</div>
-              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>Period: {periodLabel}</div>
+              <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{title}</div>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Period: {periodLabel}</div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button onClick={downloadFn} style={{ background: "#c8a86b", color: "#0c1420", border: "none", padding: "9px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={downloadFn} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
                 Download Excel
               </button>
-              <button onClick={() => setReportPreview(null)} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "8px 14px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setReportPreview(null)} style={{ background: "transparent", color: "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "8px 14px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 ✕ Close
               </button>
             </div>
@@ -4641,7 +4645,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
                   if (isHeader) return (
                     <tr key={i}>
-                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "14px 8px 4px", fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "14px 8px 4px", fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                         {row[0]}
                       </td>
                     </tr>
@@ -4654,8 +4658,8 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
                   return (
                     <tr key={i} style={{
-                      borderBottom: isTotal ? "2px solid rgba(255,255,255,0.12)" : "1px solid rgba(255,255,255,0.05)",
-                      background: isTotal ? "#0c1420" : "transparent",
+                      borderBottom: isTotal ? "2px solid rgba(var(--ink-rgb),0.12)" : "1px solid rgba(var(--ink-rgb),0.05)",
+                      background: isTotal ? "var(--page)" : "transparent",
                     }}>
                       {cells.map((cell, j) => {
                         const isNum = typeof cell === "number";
@@ -4665,10 +4669,10 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
                             padding: isTotal ? "8px 8px" : "5px 8px",
                             textAlign: isNum ? "right" : "left",
                             color: isTotal && isAmtCol
-                              ? (cell < 0 ? "#f87171" : "#34d399")
+                              ? (cell < 0 ? "var(--negative)" : "var(--positive)")
                               : isNum
-                              ? (cell < 0 ? "#ef444499" : "rgba(255,255,255,0.45)")
-                              : isSubLabel && j === 0 ? "rgba(255,255,255,0.45)" : "#e2e8f0",
+                              ? (cell < 0 ? "#ef444499" : "var(--muted)")
+                              : isSubLabel && j === 0 ? "var(--muted)" : "var(--ink)",
                             fontWeight: isTotal ? 700 : 400,
                             fontSize: isTotal ? 13 : 12,
                             paddingLeft: isSubLabel && j === 0 ? 20 : undefined,
@@ -4690,7 +4694,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           </div>
 
           {/* Footer */}
-          <div style={{ padding: "12px 24px", borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 11, color: "rgba(255,255,255,0.45)", display: "flex", justifyContent: "space-between" }}>
+          <div style={{ padding: "12px 24px", borderTop: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 11, color: "var(--muted)", display: "flex", justifyContent: "space-between" }}>
             <span>{rows.filter((r) => !r.every((c) => c === "" || c == null)).length} rows</span>
             <span>Generated {new Date().toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}</span>
           </div>
@@ -4707,13 +4711,13 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       {/* Report Preview Modal */}
       <ReportPreviewModal />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>FINANCIAL REPORTS</h2>
+        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Financial Reports</h2>
       </div>
 
       <p style={{ fontSize: 13, marginBottom: 16 }}>{managementNote} {unclassified.length > 0 && <strong>{unclassified.length} unclassified expense rows excluded from the management P&L.</strong>}</p>
       {/* Date Range Picker */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
-        <div style={{ fontSize: 12, color: "#c8a86b", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Report Period</div>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 12, fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Report Period</div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
           {[
@@ -4726,9 +4730,9 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
             { key: "custom", label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => applyPreset(p.key)} style={{
-              background: preset === p.key ? "#c8a86b" : "#1e2d3e",
-              color: preset === p.key ? "#0c1420" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${preset === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: preset === p.key ? "var(--gold)" : "var(--raised)",
+              color: preset === p.key ? "var(--page)" : "var(--muted)",
+              border: `1px solid ${preset === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "6px 12px", borderRadius: 4, fontSize: 11, fontWeight: 600
             }}>
               {p.label}
@@ -4738,41 +4742,41 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr", gap: 12, alignItems: "end" }}>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>FROM DATE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>From Date</label>
             <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPreset("custom"); }} />
           </div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TO DATE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>To Date</label>
             <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPreset("custom"); }} />
           </div>
-          <div style={{ background: "#0c1420", padding: 10, borderRadius: 4, fontSize: 11, color: "rgba(255,255,255,0.45)", gridColumn: isMobile ? "1 / -1" : "auto" }}>
-            <strong style={{ color: "#c8a86b" }}>Active period:</strong> {periodLabel}<br />
-            <span style={{ color: "rgba(255,255,255,0.45)" }}>{fTrips.length} trips · {fExpenses.length} expenses</span>
+          <div style={{ background: "var(--page)", padding: 10, borderRadius: 4, fontSize: 11, color: "var(--muted)", gridColumn: isMobile ? "1 / -1" : "auto" }}>
+            <strong style={{ color: "var(--gold)" }}>Active period:</strong> {periodLabel}<br />
+            <span style={{ color: "var(--muted)" }}>{fTrips.length} trips · {fExpenses.length} expenses</span>
           </div>
         </div>
       </div>
 
       {/* KPI Summary for filtered period */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 24 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REVENUE</div>
-          <div style={{ fontSize: 15, color: "#34d399" }}>{fmt(fTotalRevenue)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Revenue</div>
+          <div style={{ fontSize: 15, color: "var(--positive)" }}>{fmt(fTotalRevenue)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>GROSS PROFIT</div>
-          <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(fGrossProfit)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Gross Profit</div>
+          <div style={{ fontSize: 15, color: "var(--blue)" }}>{fmt(fGrossProfit)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Fleet Operating Profit</div>
-          <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(operatingProfit)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Fleet Operating Profit</div>
+          <div style={{ fontSize: 15, color: "var(--blue)" }}>{fmt(operatingProfit)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Recorded Profit</div>
-          <div style={{ fontSize: 15, color: fNetProfit >= 0 ? "#34d399" : "#f87171", fontWeight: 600 }}>{fmt(fNetProfit)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Recorded Profit</div>
+          <div style={{ fontSize: 15, color: fNetProfit >= 0 ? "var(--positive)" : "var(--negative)", fontWeight: 600 }}>{fmt(fNetProfit)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Recorded Margin</div>
-          <div style={{ fontSize: 15, color: "#c8a86b" }}>{fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 14 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Recorded Margin</div>
+          <div style={{ fontSize: 15, color: "var(--gold)" }}>{fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"}</div>
         </div>
       </div>
 
@@ -4800,13 +4804,13 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       />
 
       {/* Individual Report Download Cards */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>Downloadable Reports</h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>Period reports use the selected dates; financial position uses the end date.</div>
+            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>Downloadable Reports</h3>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Period reports use the selected dates; financial position uses the end date.</div>
           </div>
-          <button onClick={downloadAll} style={{ background: "#c8a86b", color: "#0c1420", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
+          <button onClick={downloadAll} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
             Download All as One File
           </button>
         </div>
@@ -4823,34 +4827,34 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
       {/* Visual P&L Preview */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-          <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>PROFIT & LOSS PREVIEW</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
+          <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "var(--gold)", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>Profit & Loss Preview</h3>
           <Section title="Revenue" rows={[["Freight Revenue", fTotalRevenue]]} total={fTotalRevenue} totalLabel="GROSS REVENUE" />
-          <Section title="Cost of Services" rows={[["Driver Allowances", fTrips.reduce((s, t) => s + t.sangu, 0)], ["Misc Trip Costs", fTrips.reduce((s, t) => s + t.lainAmt, 0)]]} total={fTripCosts} totalLabel="TOTAL COGS" color="#f87171" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "#60a5fa", borderTop: "2px solid rgba(255,255,255,0.12)", marginTop: 8 }}>
-            <span>GROSS PROFIT</span><span>{fmt(fGrossProfit)}</span>
+          <Section title="Cost of Services" rows={[["Driver Allowances", fTrips.reduce((s, t) => s + t.sangu, 0)], ["Misc Trip Costs", fTrips.reduce((s, t) => s + t.lainAmt, 0)]]} total={fTripCosts} totalLabel="TOTAL COGS" color="var(--negative)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "var(--blue)", borderTop: "2px solid rgba(var(--ink-rgb),0.12)", marginTop: 8 }}>
+            <span>Gross Profit</span><span>{fmt(fGrossProfit)}</span>
           </div>
-          <Section title="Truck Operating Expenses" rows={Object.entries(fTruckExpByCategory).length ? Object.entries(fTruckExpByCategory) : [["No truck expenses", 0]]} total={fTruckOpsExpenses} totalLabel="TOTAL TRUCK OPS" color="#c8a86b" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "#60a5fa", borderTop: "1px solid rgba(255,255,255,0.12)", marginTop: 8 }}>
+          <Section title="Truck Operating Expenses" rows={Object.entries(fTruckExpByCategory).length ? Object.entries(fTruckExpByCategory) : [["No truck expenses", 0]]} total={fTruckOpsExpenses} totalLabel="TOTAL TRUCK OPS" color="var(--gold)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "var(--blue)", borderTop: "1px solid rgba(var(--ink-rgb),0.12)", marginTop: 8 }}>
             <span>Fleet Operating Profit</span><span>{fmt(operatingProfit)}</span>
           </div>
-          <Section title="Overhead (SG&A)" rows={Object.entries(fOverheadExpByCategory).length ? Object.entries(fOverheadExpByCategory) : [["No overhead", 0]]} total={fOverheadExpenses} totalLabel="TOTAL OVERHEAD" color="rgba(255,255,255,0.45)" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 16, fontWeight: 700, color: fNetProfit >= 0 ? "#34d399" : "#f87171", borderTop: "2px solid rgba(200,168,107,0.35)", marginTop: 8 }}>
+          <Section title="Overhead (SG&A)" rows={Object.entries(fOverheadExpByCategory).length ? Object.entries(fOverheadExpByCategory) : [["No overhead", 0]]} total={fOverheadExpenses} totalLabel="TOTAL OVERHEAD" color="var(--muted)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 16, fontWeight: 700, color: fNetProfit >= 0 ? "var(--positive)" : "var(--negative)", borderTop: "2px solid rgba(200,168,107,0.35)", marginTop: 8 }}>
             <span>Recorded Profit / (Loss)</span><span>{fmt(fNetProfit)}</span>
           </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
             <h3>Recorded Cash Movements</h3>
             <p style={{ fontSize: 12, margin: "8px 0" }}>Main cash ledger only; internal transfers may be included. Not a classified cash flow statement.</p>
             <Section title="Cash Ledger" rows={[["Opening Recorded Cash", cashSummary.opening], ["Inflows", cashSummary.inflows], ["Outflows", -cashSummary.outflows], ["Net Movement", cashSummary.net]]} total={cashSummary.closing} totalLabel="Closing Recorded Cash" />
             {cashSummary.excluded > 0 && <p role="alert">{cashSummary.excluded} invalid or undated cash entries excluded.</p>}
           </div>
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
             <h3>Recorded Financial Position</h3>
             <p style={{ fontSize: 12, margin: "8px 0" }}>As of {asOf} · provisional, not a complete balance sheet.</p>
-            {[["Main Cash",position.cash],["Fleet Purchase Cost",position.fleetCost],["Recorded Owner Capital",position.ownerCapital],["Original Recorded Loan Amounts",position.loanRecorded],["Recorded Installments",position.loanInstallments]].map(([label,amount]) => <div key={label} style={{display:"flex",justifyContent:"space-between",gap:12,padding:"8px 0",borderBottom:"1px solid rgba(255,255,255,0.08)"}}><span>{label}</span><strong>{fmt(amount)}</strong></div>)}
+            {[["Main Cash",position.cash],["Fleet Purchase Cost",position.fleetCost],["Recorded Owner Capital",position.ownerCapital],["Original Recorded Loan Amounts",position.loanRecorded],["Recorded Installments",position.loanInstallments]].map(([label,amount]) => <div key={label} style={{display:"flex",justifyContent:"space-between",gap:12,padding:"8px 0",borderBottom:"1px solid rgba(var(--ink-rgb),0.08)"}}><span>{label}</span><strong>{fmt(amount)}</strong></div>)}
             <p style={{ fontSize: 12, marginTop: 12 }}>Outstanding principal, net assets, retained earnings and equity are unavailable until loan, asset and accrual records are reconciled.</p>
           </div>
         </div>
@@ -4884,8 +4888,8 @@ function DashboardAccess() {
     } catch (error) { setMessage(error.message || "Could not update access. Please retry."); }
     finally { setBusy(false); }
   }
-  return <section style={{ background: "#162030", border: "1px solid #c8a86b55", borderRadius: 8, padding: 22, marginBottom: 20 }}>
-    <h3 style={{ marginTop: 0, color: "#c8a86b" }}>Dashboard Access</h3>
+  return <section style={{ background: "var(--panel)", border: "1px solid color-mix(in srgb, var(--gold) 33%, transparent)", borderRadius: 8, padding: 22, marginBottom: 20 }}>
+    <h3 style={{ marginTop: 0, color: "var(--gold)" }}>Dashboard Access</h3>
     <p style={{ fontSize: 13, lineHeight: 1.6 }}>Authorize individual email addresses. Added users can view, edit, import, and delete accounting records. Only the owner can manage access.</p>
     <form onSubmit={e => { e.preventDefault(); save(email, true); }}>
       <label htmlFor="access-email">Email address</label>
@@ -4893,11 +4897,11 @@ function DashboardAccess() {
       <button style={authButton} disabled={busy || !loaded}>Add authorized email</button>
     </form>
     {!loaded && <button style={{ ...authButton, marginTop: 12 }} disabled={busy} onClick={() => { setBusy(true); refresh().catch(() => setMessage("Could not load access settings.")).finally(() => setBusy(false)); }}>Retry loading</button>}
-    <ul style={{ padding: 0, listStyle: "none" }}>{emails.map(entry => <li key={entry.email} style={{ padding: "14px 0", borderBottom: "1px solid #ffffff18", display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
+    <ul style={{ padding: 0, listStyle: "none" }}>{emails.map(entry => <li key={entry.email} style={{ padding: "14px 0", borderBottom: "1px solid var(--rule)", display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
       <div style={{ overflowWrap: "anywhere" }}>{entry.email}<small style={{ display: "block", opacity: .65, marginTop: 4 }}>{entry.role === "owner" ? "Owner · protected" : entry.status}</small></div>
       {entry.role !== "owner" && <button style={{ ...authButton, background: "#4b2430", color: "#fecaca" }} disabled={busy} onClick={() => setRemove(entry.email)}>Remove</button>}
     </li>)}</ul>
-    {remove && <div role="alertdialog" aria-label="Remove dashboard access" style={{ padding: 16, border: "1px solid #f87171", borderRadius: 6 }}>
+    {remove && <div role="alertdialog" aria-label="Remove dashboard access" style={{ padding: 16, border: "1px solid var(--negative)", borderRadius: 6 }}>
       <p>Remove access for {remove}? Their next request to load or save records will be blocked.</p>
       <button style={authButton} disabled={busy} onClick={() => save(remove, false)}>Remove access</button>{" "}<button style={authButton} disabled={busy} onClick={() => setRemove(null)}>Cancel</button>
     </div>}
@@ -4992,9 +4996,9 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
   const warned = auditResults ? auditResults.filter((r) => r.status === "warn").length : 0;
   const failed = auditResults ? auditResults.filter((r) => r.status === "fail").length : 0;
 
-  const card = { background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 16 };
-  const sectionTitle = { fontSize: 13, color: "#c8a86b", letterSpacing: 1, textTransform: "uppercase", fontWeight: 700, margin: "0 0 16px 0" };
-  const inputStyle = { width: "100%", padding: "8px 10px", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 5, fontSize: 13, outline: "none", boxSizing: "border-box", marginBottom: 10 };
+  const card = { background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 16 };
+  const sectionTitle = { fontSize: 13, color: "var(--gold)", letterSpacing: 1, textTransform: "none", fontWeight: 700, margin: "0 0 16px 0" };
+  const inputStyle = { width: "100%", padding: "8px 10px", border: "1px solid rgba(var(--ink-rgb),0.12)", borderRadius: 5, fontSize: 13, outline: "none", boxSizing: "border-box", marginBottom: 10 };
 
   return (
     <div style={{ maxWidth: 640, margin: "0 auto" }}>
@@ -5003,45 +5007,45 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
       <div style={card}>
         <h3 style={sectionTitle}>Change Password</h3>
         <form onSubmit={handleChangePwd}>
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Current Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>Current Password</label>
           <input type="password" value={curPwd} onChange={(e) => { setCurPwd(e.target.value); setPwdErr(""); }} style={inputStyle} autoComplete="current-password" />
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>New Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>New Password</label>
           <input type="password" value={newPwd} onChange={(e) => { setNewPwd(e.target.value); setPwdErr(""); }} style={inputStyle} autoComplete="new-password" />
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Confirm New Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>Confirm New Password</label>
           <input type="password" value={confPwd} onChange={(e) => { setConfPwd(e.target.value); setPwdErr(""); }} style={{ ...inputStyle, marginBottom: 4 }} autoComplete="new-password" />
-          {pwdErr && <div style={{ fontSize: 12, color: "#f87171", marginBottom: 10 }}>{pwdErr}</div>}
-          <button type="submit" style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Update Password</button>
+          {pwdErr && <div style={{ fontSize: 12, color: "var(--negative)", marginBottom: 10 }}>{pwdErr}</div>}
+          <button type="submit" style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Update Password</button>
         </form>
       </div>
 
       {/* Section B — Activity Log */}
       <div style={card}>
-        <h3 style={sectionTitle}>Activity Log <span style={{ fontWeight: 400, fontSize: 11, color: "rgba(255,255,255,0.25)" }}>({activityLog ? activityLog.length : 0} entries)</span></h3>
+        <h3 style={sectionTitle}>Activity Log <span style={{ fontWeight: 400, fontSize: 11, color: "var(--faint)" }}>({activityLog ? activityLog.length : 0} entries)</span></h3>
         {(!activityLog || activityLog.length === 0) ? (
-          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>No activity recorded yet.</div>
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>No activity recorded yet.</div>
         ) : (
           <>
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
                 <thead>
-                  <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>TIME</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>ACTION</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>TYPE</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px" }}>DESCRIPTION</th>
+                  <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Time</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Action</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Type</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px" }}>Description</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[...activityLog].slice(0, actPage).map((entry) => {
-                    const bc = entry.action === "add" ? "#34d399" : entry.action === "delete" ? "#f87171" : entry.action === "import" ? "#0d1e30" : entry.action === "undo" ? "#f59e0b" : entry.action === "migration" ? "rgba(255,255,255,0.45)" : "#f59e0b";
+                    const bc = entry.action === "add" ? "var(--positive)" : entry.action === "delete" ? "var(--negative)" : entry.action === "import" ? "var(--nav)" : entry.action === "undo" ? "var(--orange)" : entry.action === "migration" ? "var(--muted)" : "var(--orange)";
                     return (
-                      <tr key={entry.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                        <td style={{ padding: "6px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11, whiteSpace: "nowrap" }}>{new Date(entry.at).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" })}</td>
+                      <tr key={entry.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                        <td style={{ padding: "6px 8px", color: "var(--muted)", fontSize: 11, whiteSpace: "nowrap" }}>{new Date(entry.at).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" })}</td>
                         <td style={{ padding: "6px 8px" }}>
-                          <span style={{ background: bc + "22", color: bc, border: `1px solid ${bc}44`, padding: "2px 7px", borderRadius: 3, fontSize: 11, fontWeight: 700, textTransform: "uppercase" }}>{entry.action}</span>
+                          <span style={{ background: "color-mix(in srgb, " + bc + " 13%, transparent)", color: bc, border: `1px solid color-mix(in srgb, ${bc} 27%, transparent)`, padding: "2px 7px", borderRadius: 3, fontSize: 11, fontWeight: 700, textTransform: "none" }}>{entry.action}</span>
                         </td>
-                        <td style={{ padding: "6px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{entry.type}</td>
-                        <td style={{ padding: "6px 8px", color: "#e2e8f0", fontSize: 12 }}>{entry.description}</td>
+                        <td style={{ padding: "6px 8px", color: "var(--muted)", fontSize: 11 }}>{entry.type}</td>
+                        <td style={{ padding: "6px 8px", color: "var(--ink)", fontSize: 12 }}>{entry.description}</td>
                       </tr>
                     );
                   })}
@@ -5049,7 +5053,7 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
               </table>
             </div>
             {activityLog.length > actPage && (
-              <button onClick={() => setActPage((p) => p + 25)} style={{ marginTop: 12, background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", padding: "6px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setActPage((p) => p + 25)} style={{ marginTop: 12, background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", padding: "6px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 Load more ({activityLog.length - actPage} remaining)
               </button>
             )}
@@ -5060,33 +5064,33 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
       {/* Section C — Financial Audit */}
       <div style={card}>
         <h3 style={sectionTitle}>Financial Audit</h3>
-        <button onClick={runAudit} disabled={auditing} style={{ background: "#0d1e30", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
+        <button onClick={runAudit} disabled={auditing} style={{ background: "var(--nav)", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
           {auditing ? "Running..." : "Run Audit"}
         </button>
         {auditResults && (
           <>
             <div style={{ marginBottom: 12, fontSize: 13 }}>
-              <span style={{ color: "#34d399", fontWeight: 700 }}>{passed} passed</span>
-              {warned > 0 && <span style={{ color: "#f59e0b", fontWeight: 700 }}> · {warned} warning{warned !== 1 ? "s" : ""}</span>}
-              {failed > 0 && <span style={{ color: "#f87171", fontWeight: 700 }}> · {failed} issue{failed !== 1 ? "s" : ""}</span>}
+              <span style={{ color: "var(--positive)", fontWeight: 700 }}>{passed} passed</span>
+              {warned > 0 && <span style={{ color: "var(--orange)", fontWeight: 700 }}> · {warned} warning{warned !== 1 ? "s" : ""}</span>}
+              {failed > 0 && <span style={{ color: "var(--negative)", fontWeight: 700 }}> · {failed} issue{failed !== 1 ? "s" : ""}</span>}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {auditResults.map((r, i) => {
-                const statusColor = r.status === "pass" ? "#34d399" : r.status === "warn" ? "#f59e0b" : "#f87171";
+                const statusColor = r.status === "pass" ? "var(--positive)" : r.status === "warn" ? "var(--orange)" : "var(--negative)";
                 const statusLabel = r.status === "pass" ? "PASS" : r.status === "warn" ? "WARN" : "FAIL";
                 const detailArr = Array.isArray(r.detail) ? r.detail : null;
                 return (
-                  <div key={i} style={{ border: `1px solid ${statusColor}44`, borderRadius: 6, padding: "12px 16px", background: statusColor + "08" }}>
+                  <div key={i} style={{ border: `1px solid color-mix(in srgb, ${statusColor} 27%, transparent)`, borderRadius: 6, padding: "12px 16px", background: "color-mix(in srgb, " + statusColor + " 3%, transparent)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: detailArr ? 8 : 2 }}>
                       <span style={{ background: statusColor, color: "#fff", fontSize: 10, fontWeight: 800, letterSpacing: 1, padding: "2px 8px", borderRadius: 3, minWidth: 36, textAlign: "center" }}>{statusLabel}</span>
-                      <span style={{ fontSize: 13, color: "#e2e8f0", fontWeight: 600 }}>{r.label}</span>
+                      <span style={{ fontSize: 13, color: "var(--ink)", fontWeight: 600 }}>{r.label}</span>
                     </div>
                     {detailArr ? (
-                      <ul style={{ margin: "4px 0 0 46px", padding: 0, fontSize: 12, color: "rgba(255,255,255,0.45)", lineHeight: 1.6 }}>
+                      <ul style={{ margin: "4px 0 0 46px", padding: 0, fontSize: 12, color: "var(--muted)", lineHeight: 1.6 }}>
                         {detailArr.map((d, j) => <li key={j}>{d}</li>)}
                       </ul>
                     ) : (
-                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginLeft: 46 }}>{r.detail}</div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginLeft: 46 }}>{r.detail}</div>
                     )}
                   </div>
                 );
@@ -5097,46 +5101,46 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
       </div>
 
       {/* Section D — Import History */}
-      <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.08)", borderRadius:8, overflow:"hidden", marginBottom:16 }}>
+      <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.08)", borderRadius:8, overflow:"hidden", marginBottom:16 }}>
         <div onClick={() => setImportHistoryOpen(o => !o)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"14px 20px", cursor:"pointer" }}>
-          <h3 style={{ fontSize:13, color:"#c8a86b", letterSpacing:1, textTransform:"uppercase", fontWeight:700, margin:0 }}>Import History</h3>
+          <h3 style={{ fontSize:13, color:"var(--gold)", letterSpacing:1, textTransform:"none", fontWeight:700, margin:0 }}>Import History</h3>
           <div style={{ display:"flex", alignItems:"center", gap:10 }}>
-            <span style={{ fontSize:11, background:"rgba(200,168,107,0.13)", color:"#c8a86b", border:"1px solid rgba(200,168,107,0.3)", padding:"2px 8px", borderRadius:3 }}>
+            <span style={{ fontSize:11, background:"rgba(200,168,107,0.13)", color:"var(--gold)", border:"1px solid rgba(200,168,107,0.3)", padding:"2px 8px", borderRadius:3 }}>
               {importLogs ? importLogs.length : 0} import{(!importLogs || importLogs.length !== 1) ? "s" : ""}
             </span>
-            <span style={{ fontSize:13, color:"#c8a86b" }}>{importHistoryOpen ? "▼" : "▶"}</span>
+            <span style={{ fontSize:13, color:"var(--gold)" }}>{importHistoryOpen ? "▼" : "▶"}</span>
           </div>
         </div>
         {importHistoryOpen && importLogs && importLogs.length > 0 && (
-          <div style={{ padding:"0 20px 20px", borderTop:"1px solid rgba(255,255,255,0.08)" }}>
+          <div style={{ padding:"0 20px 20px", borderTop:"1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div style={{ overflowX:"auto", marginTop:14 }}>
               <table style={{ width:"100%", fontSize:12, borderCollapse:"collapse", minWidth:540 }}>
                 <thead>
-                  <tr style={{ color:"rgba(255,255,255,0.45)", borderBottom:"1px solid rgba(255,255,255,0.08)" }}>
-                    <th style={{ textAlign:"left", padding:"6px 8px", whiteSpace:"nowrap" }}>IMPORTED AT</th>
-                    <th style={{ textAlign:"left", padding:"6px 8px" }}>PERIOD</th>
-                    <th style={{ textAlign:"left", padding:"6px 8px" }}>FILE</th>
-                    <th style={{ textAlign:"right", padding:"6px 8px" }}>TRIPS</th>
-                    <th style={{ textAlign:"right", padding:"6px 8px" }}>EXPENSES</th>
-                    <th style={{ textAlign:"center", padding:"6px 8px" }}>ACTION</th>
+                  <tr style={{ color:"var(--muted)", borderBottom:"1px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <th style={{ textAlign:"left", padding:"6px 8px", whiteSpace:"nowrap" }}>Imported At</th>
+                    <th style={{ textAlign:"left", padding:"6px 8px" }}>Period</th>
+                    <th style={{ textAlign:"left", padding:"6px 8px" }}>File</th>
+                    <th style={{ textAlign:"right", padding:"6px 8px" }}>Trips</th>
+                    <th style={{ textAlign:"right", padding:"6px 8px" }}>Expenses</th>
+                    <th style={{ textAlign:"center", padding:"6px 8px" }}>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {importLogs.map(log => (
-                    <tr key={log.id} style={{ borderBottom:"1px solid rgba(255,255,255,0.05)" }}>
-                      <td style={{ padding:"8px", color:"rgba(255,255,255,0.45)", fontSize:11, whiteSpace:"nowrap" }}>
+                    <tr key={log.id} style={{ borderBottom:"1px solid rgba(var(--ink-rgb),0.05)" }}>
+                      <td style={{ padding:"8px", color:"var(--muted)", fontSize:11, whiteSpace:"nowrap" }}>
                         {new Date(log.importedAt).toLocaleString("en-US", { dateStyle:"short", timeStyle:"short" })}
                       </td>
-                      <td style={{ padding:"8px", color:"#c8a86b", fontWeight:600 }}>{log.monthYear}</td>
-                      <td style={{ padding:"8px", color:"rgba(255,255,255,0.45)", fontSize:11 }} title={log.fileName}>
+                      <td style={{ padding:"8px", color:"var(--gold)", fontWeight:600 }}>{log.monthYear}</td>
+                      <td style={{ padding:"8px", color:"var(--muted)", fontSize:11 }} title={log.fileName}>
                         {log.fileName.length > 28 ? log.fileName.slice(0,25)+"..." : log.fileName}
                       </td>
-                      <td style={{ padding:"8px", textAlign:"right", color:"#34d399" }}>{log.summary.tripCount}</td>
-                      <td style={{ padding:"8px", textAlign:"right", color:"#f59e0b" }}>{log.summary.expenseCount}</td>
+                      <td style={{ padding:"8px", textAlign:"right", color:"var(--positive)" }}>{log.summary.tripCount}</td>
+                      <td style={{ padding:"8px", textAlign:"right", color:"var(--orange)" }}>{log.summary.expenseCount}</td>
                       <td style={{ padding:"8px", textAlign:"center" }}>
                         <button
                           onClick={() => setUndoTarget(log.id)}
-                          style={{ background:"transparent", border:"1px solid rgba(248,113,113,0.4)", color:"#f87171", padding:"4px 10px", borderRadius:3, fontSize:11, cursor:"pointer" }}
+                          style={{ background:"transparent", border:"1px solid rgba(248,113,113,0.4)", color:"var(--negative)", padding:"4px 10px", borderRadius:3, fontSize:11, cursor:"pointer" }}
                         >Undo</button>
                       </td>
                     </tr>
@@ -5147,53 +5151,53 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
           </div>
         )}
         {importHistoryOpen && (!importLogs || importLogs.length === 0) && (
-          <div style={{ padding:"14px 20px", borderTop:"1px solid rgba(255,255,255,0.08)", fontSize:12, color:"rgba(255,255,255,0.45)" }}>No imports yet.</div>
+          <div style={{ padding:"14px 20px", borderTop:"1px solid rgba(var(--ink-rgb),0.08)", fontSize:12, color:"var(--muted)" }}>No imports yet.</div>
         )}
       </div>
 
       {/* Undo confirmation inline */}
       {undoTarget && (
         <div style={{ background:"rgba(248,113,113,0.08)", border:"1px solid rgba(248,113,113,0.3)", borderRadius:8, padding:16, marginBottom:16 }}>
-          <div style={{ fontSize:13, color:"#f87171", fontWeight:700, marginBottom:10 }}>Confirm undo import</div>
+          <div style={{ fontSize:13, color:"var(--negative)", fontWeight:700, marginBottom:10 }}>Confirm undo import</div>
           <input type="text" placeholder="Type UNDO" value={undoPwd} onChange={e => setUndoPwd(e.target.value)}
-            style={{ width:"100%", padding:"8px 10px", background:"#0f1c2a", border:`1px solid ${undoErr?"#f87171":"rgba(255,255,255,0.12)"}`, borderRadius:4, color:"#e2e8f0", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
-          {undoErr && <div style={{ fontSize:11, color:"#f87171", marginBottom:8 }}>{undoErr}</div>}
+            style={{ width:"100%", padding:"8px 10px", background:"var(--input)", border:`1px solid ${undoErr?"var(--negative)":"rgba(var(--ink-rgb),0.12)"}`, borderRadius:4, color:"var(--ink)", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
+          {undoErr && <div style={{ fontSize:11, color:"var(--negative)", marginBottom:8 }}>{undoErr}</div>}
           <div style={{ display:"flex", gap:8 }}>
-            <button onClick={() => { setUndoTarget(null); setUndoPwd(""); setUndoErr(""); }} style={{ background:"transparent", border:"1px solid rgba(255,255,255,0.12)", color:"rgba(255,255,255,0.5)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
+            <button onClick={() => { setUndoTarget(null); setUndoPwd(""); setUndoErr(""); }} style={{ background:"transparent", border:"1px solid rgba(var(--ink-rgb),0.12)", color:"var(--muted)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
             <button onClick={() => {
               if (undoPwd === "UNDO") { undoImport(undoTarget); setUndoTarget(null); setUndoPwd(""); setUndoErr(""); showToast("Import undone!"); }
               else setUndoErr("Type UNDO exactly");
-            }} style={{ background:"#f87171", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Confirm Undo</button>
+            }} style={{ background:"var(--negative)", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Confirm Undo</button>
           </div>
         </div>
       )}
 
       {/* Section E — Danger Zone */}
       <div style={{ borderTop:"2px solid rgba(248,113,113,0.2)", paddingTop:20 }}>
-        <div style={{ fontSize:11, color:"#f87171", fontWeight:700, textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Danger Zone</div>
+        <div style={{ fontSize:11, color:"var(--negative)", fontWeight:700, textTransform:"none", letterSpacing:1, marginBottom:12 }}>Danger Zone</div>
         <div style={{ background:"rgba(248,113,113,0.05)", border:"1px solid rgba(248,113,113,0.2)", borderRadius:8, padding:16, display:"flex", justifyContent:"space-between", alignItems:"center", flexWrap:"wrap", gap:12 }}>
           <div>
-            <div style={{ fontSize:13, color:"#e2e8f0", fontWeight:600 }}>Reset All Data</div>
-            <div style={{ fontSize:12, color:"rgba(255,255,255,0.45)", marginTop:4 }}>Permanently delete all trips, expenses, cash entries, loans, assets, capital, and import history.</div>
+            <div style={{ fontSize:13, color:"var(--ink)", fontWeight:600 }}>Reset All Data</div>
+            <div style={{ fontSize:12, color:"var(--muted)", marginTop:4 }}>Permanently delete all trips, expenses, cash entries, loans, assets, capital, and import history.</div>
           </div>
-          <button onClick={() => setShowReset(true)} style={{ background:"rgba(248,113,113,0.1)", border:"1px solid rgba(248,113,113,0.4)", color:"#f87171", padding:"10px 20px", borderRadius:6, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>
+          <button onClick={() => setShowReset(true)} style={{ background:"rgba(248,113,113,0.1)", border:"1px solid rgba(248,113,113,0.4)", color:"var(--negative)", padding:"10px 20px", borderRadius:6, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>
             Reset All Data
           </button>
         </div>
         {showReset && (
           <div style={{ background:"rgba(248,113,113,0.08)", border:"1px solid rgba(248,113,113,0.3)", borderRadius:8, padding:16, marginTop:12 }}>
-            <div style={{ fontSize:13, color:"#f87171", fontWeight:700, marginBottom:10 }}>Type RESET to confirm full reset</div>
+            <div style={{ fontSize:13, color:"var(--negative)", fontWeight:700, marginBottom:10 }}>Type RESET to confirm full reset</div>
             <input type="text" placeholder="Type RESET" value={resetPwd} onChange={e => setResetPwd(e.target.value)}
-              style={{ width:"100%", padding:"8px 10px", background:"#0f1c2a", border:`1px solid ${resetErr?"#f87171":"rgba(255,255,255,0.12)"}`, borderRadius:4, color:"#e2e8f0", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
-            {resetErr && <div style={{ fontSize:11, color:"#f87171", marginBottom:8 }}>{resetErr}</div>}
+              style={{ width:"100%", padding:"8px 10px", background:"var(--input)", border:`1px solid ${resetErr?"var(--negative)":"rgba(var(--ink-rgb),0.12)"}`, borderRadius:4, color:"var(--ink)", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
+            {resetErr && <div style={{ fontSize:11, color:"var(--negative)", marginBottom:8 }}>{resetErr}</div>}
             <div style={{ display:"flex", gap:8 }}>
-              <button onClick={() => { setShowReset(false); setResetPwd(""); setResetErr(""); }} style={{ background:"transparent", border:"1px solid rgba(255,255,255,0.12)", color:"rgba(255,255,255,0.5)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
+              <button onClick={() => { setShowReset(false); setResetPwd(""); setResetErr(""); }} style={{ background:"transparent", border:"1px solid rgba(var(--ink-rgb),0.12)", color:"var(--muted)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
               <button onClick={() => {
                 if (resetPwd !== "RESET") { setResetErr("Type RESET exactly"); return; }
                 resetAll();
                 showToast("All data has been reset.", "error");
                 setShowReset(false); setResetPwd(""); setResetErr("");
-              }} style={{ background:"#f87171", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Yes, Reset Everything</button>
+              }} style={{ background:"var(--negative)", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Yes, Reset Everything</button>
             </div>
           </div>
         )}
@@ -5204,30 +5208,30 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
 
 // Authentication grants access only after the database verifies owner membership.
 function AuthPanel({ children }) {
-  return <main className="kinkin-auth" style={{ minHeight: "100svh", boxSizing: "border-box", display: "grid", placeItems: "center", background: "#0c1420", color: "#e2e8f0", colorScheme: "dark", fontFamily: "Inter, sans-serif", padding: "24px 16px", textAlign: "left" }}>
+  return <main className="kinkin-auth" style={{ minHeight: "100svh", boxSizing: "border-box", display: "grid", placeItems: "center", background: "var(--page)", color: "var(--ink)", colorScheme: "inherit", fontFamily: "Source Sans 3, sans-serif", padding: "24px 16px", textAlign: "left" }}>
     <style>{`
-      .kinkin-auth h2 { color: #f1f5f9; font-family: Montserrat, sans-serif; font-size: 20px; font-weight: 700; line-height: 1.3; margin: 0 0 20px; text-align: center; }
+      .kinkin-auth h2 { color: var(--ink); font-family: Newsreader, Georgia, serif; font-size: 20px; font-weight: 700; line-height: 1.3; margin: 0 0 20px; text-align: center; }
       .kinkin-auth form { display: grid; gap: 16px; }
       .kinkin-auth form label { display: block; font-size: 13px; font-weight: 600; line-height: 1.5; }
       .kinkin-auth form input { margin: 7px 0 0 !important; min-height: 46px; }
       .kinkin-auth button { font-family: inherit; font-size: 14px; line-height: 1.4; min-height: 44px; box-sizing: border-box; }
       .kinkin-auth form button { width: 100%; }
       .kinkin-auth button:disabled { opacity: .6; cursor: not-allowed !important; }
-      .kinkin-auth :is(button, input, a):focus-visible { outline: 2px solid #e4c58a; outline-offset: 3px; }
+      .kinkin-auth :is(button, input, a):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 3px; }
       .kinkin-auth [role="status"], .kinkin-auth [role="alert"] { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
     `}</style>
-    <section style={{ width: "100%", maxWidth: 420, boxSizing: "border-box", background: "#111e2e", border: "1px solid #c8a86b44", borderRadius: 16, padding: "clamp(20px, 5vw, 32px)", boxShadow: "0 16px 48px #0003" }}>
-      <header style={{ textAlign: "center", marginBottom: 26 }}>
+    <section style={{ width: "100%", maxWidth: 420, boxSizing: "border-box", background: "var(--panel)", border: "1px solid color-mix(in srgb, var(--gold) 27%, transparent)", borderRadius: 16, padding: "clamp(20px, 5vw, 32px)", boxShadow: "0 16px 48px #0003" }}>
+      <div style={{display:"flex",justifyContent:"flex-end",marginBottom:12}}><AppearanceControl /></div><header style={{ textAlign: "center", marginBottom: 26 }}>
         <img src="/logo-light.png" alt="Kin Kin Trukindo logo" style={{ display: "block", margin: "0 auto", width: 96, maxWidth: "100%", background: "white", padding: 8, borderRadius: 10, boxSizing: "border-box" }} />
-        <h1 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "#c8a86b" }}>KIN KIN TRUKINDO</h1>
-        <p style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 13, fontWeight: 500, margin: 0, color: "#b8c5d6" }}>Admin Dashboard</p>
+        <h1 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "var(--gold)" }}>KIN KIN TRUKINDO</h1>
+        <p style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 13, fontWeight: 500, margin: 0, color: "var(--muted)" }}>Admin Dashboard</p>
       </header>{children}
-      <div style={{ marginTop: 22, paddingTop: 18, borderTop: "1px solid #ffffff18", textAlign: "center" }}><CustomerWebsiteLink /></div>
+      <div style={{ marginTop: 22, paddingTop: 18, borderTop: "1px solid var(--rule)", textAlign: "center" }}><CustomerWebsiteLink /></div>
     </section>
   </main>;
 }
-const authInput = { display: "block", width: "100%", boxSizing: "border-box", margin: "8px 0 18px", padding: 12, borderRadius: 6, border: "1px solid #536176", background: "#0c1420", color: "white", fontSize: 16 };
-const authButton = { padding: "12px 18px", background: "#c8a86b", color: "#0c1420", border: 0, borderRadius: 6, cursor: "pointer", fontWeight: 700 };
+const authInput = { display: "block", width: "100%", boxSizing: "border-box", margin: "8px 0 18px", padding: 12, borderRadius: 6, border: "1px solid #536176", background: "var(--page)", color: "white", fontSize: 16 };
+const authButton = { padding: "12px 18px", background: "var(--gold)", color: "var(--on-accent)", border: 0, borderRadius: 6, cursor: "pointer", fontWeight: 700 };
 function LoginGate() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -5265,8 +5269,8 @@ function LoginGate() {
     {message && <p role="status">{message}</p>}
   </form>
     <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
-      {!reset && <button type="button" disabled={busy} style={{ ...authButton, width: "100%", background: "transparent", border: "1px solid #c8a86b88", color: "#e4c58a" }} onClick={emailLink}>Email me a sign-in link</button>}
-      <button type="button" disabled={busy} onClick={() => { setReset(!reset); setMessage(""); }} style={{ ...authButton, width: "100%", background: "transparent", color: "#e4c58a", padding: "8px 12px" }}>{reset ? "Back to sign in" : "Forgot password?"}</button>
+      {!reset && <button type="button" disabled={busy} style={{ ...authButton, width: "100%", background: "transparent", border: "1px solid color-mix(in srgb, var(--gold) 53%, transparent)", color: "var(--gold-text)" }} onClick={emailLink}>Email me a sign-in link</button>}
+      <button type="button" disabled={busy} onClick={() => { setReset(!reset); setMessage(""); }} style={{ ...authButton, width: "100%", background: "transparent", color: "var(--gold-text)", padding: "8px 12px" }}>{reset ? "Back to sign in" : "Forgot password?"}</button>
     </div></AuthPanel>;
 }
 function SetAccountPassword({ onComplete, onSignOut }) {
@@ -5291,7 +5295,49 @@ function SetAccountPassword({ onComplete, onSignOut }) {
     {error && <p role="alert">{error}</p>}<button style={authButton} disabled={busy}>{busy ? "Saving…" : "Save password"}</button>
   </form><button style={{ ...authButton, marginTop: 16 }} onClick={onSignOut}>Cancel and sign out</button></AuthPanel>;
 }
-export default function App() {
+function resolveAppearance(mode,hour){return mode==="dark"||(mode==="auto"&&(hour<6||hour>=18))?"dark":"light";}
+const AppearanceContext=createContext({mode:"auto",setMode:()=>{}});
+function AppearanceControl(){const {mode,setMode}=useContext(AppearanceContext);return <label style={{display:"inline-flex",alignItems:"center",gap:8,fontSize:13}}>Appearance <select aria-label="Appearance" style={{width:"auto"}} value={mode} onChange={e=>setMode(e.target.value)}><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>;}
+function EditorialAppearance({children}){
+ const [mode,setMode]=useState(()=>{try{const m=localStorage.getItem("kkAppearance");return ["auto","light","dark"].includes(m)?m:"auto";}catch{return "auto";}});
+ const [hour,setHour]=useState(()=>new Date().getHours());
+ useEffect(()=>{const update=()=>setHour(new Date().getHours());const timer=setInterval(update,15000);window.addEventListener("focus",update);document.addEventListener("visibilitychange",update);return()=>{clearInterval(timer);window.removeEventListener("focus",update);document.removeEventListener("visibilitychange",update);};},[]);
+ useEffect(()=>{try{localStorage.setItem("kkAppearance",mode);}catch{}},[mode]);
+ const theme=resolveAppearance(mode,hour);
+ useEffect(()=>{document.documentElement.dataset.kkTheme=theme;return()=>delete document.documentElement.dataset.kkTheme;},[theme]);
+ return <AppearanceContext.Provider value={{mode,setMode}}><div className="kk-editorial" data-theme={theme}><style>{`
+ @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&family=Newsreader:wght@400;500;600;700&family=Source+Sans+3:wght@400;500;600;700&display=swap');
+ html[data-kk-theme],.kk-editorial{--page:#0c1420;--panel:#162030;--raised:#1e2d3e;--nav:#0d1e30;--input:#0f1c2a;--ink:#e2e8f0;--muted:#a6b4c6;--faint:#8998aa;--gold:#c8a86b;--gold-text:#e4c58a;--positive:#34d399;--negative:#f87171;--blue:#60a5fa;--purple:#a78bfa;--orange:#f59e0b;--pink:#ec4899;--on-accent:#0c1420;--rule:#ffffff20;--track:#ffffff12;--ink-rgb:255,255,255;--green-panel:#102a29;color-scheme:dark}
+ html[data-kk-theme="light"],.kk-editorial[data-theme="light"]{--page:#f7f4ee;--panel:#fffdfa;--raised:#ede9df;--nav:#e9e5da;--input:#fffdfa;--ink:#1b3f60;--muted:#526575;--faint:#647481;--gold:#a39159;--gold-text:#756331;--positive:#4a643c;--negative:#a04b40;--blue:#1b3f60;--purple:#725b91;--orange:#94600e;--pink:#9e526b;--on-accent:#172d3c;--rule:#1b3f6028;--track:#1b3f6010;--ink-rgb:27,63,96;--green-panel:#edf1e8;color-scheme:light}
+ html[data-kk-theme],html[data-kk-theme] body{background:var(--page)!important;color:var(--ink)!important;margin:0}
+ .kk-editorial{min-height:100vh;background:var(--page);color:var(--ink);font:15px/1.45 "Source Sans 3",Arial,sans-serif;text-align:left;font-variant-numeric:tabular-nums}
+ .kk-editorial *{box-sizing:border-box}
+ .kk-editorial h1,.kk-editorial h2,.kk-editorial h3,.kk-editorial h4{font-family:"Newsreader",Georgia,serif!important;text-transform:none!important;letter-spacing:0!important;text-align:left;line-height:1.2;color:var(--ink)!important}
+ .kk-editorial h2{font-size:clamp(25px,3vw,36px)!important;font-weight:600!important}
+ .kk-editorial h3{font-size:21px!important;font-weight:600!important}
+ .kk-editorial :is(button,input,select,textarea,table){font-family:"Source Sans 3",Arial,sans-serif!important;font-variant-numeric:tabular-nums}
+ .kk-editorial :is(input,select,textarea){color:var(--ink)!important;background:var(--input)!important;border-color:var(--rule)!important}
+ .kk-editorial input::placeholder{color:var(--faint)!important}
+ .kk-editorial :is(input[type=checkbox],input[type=radio]){width:auto!important;accent-color:var(--gold-text)}
+ .kk-editorial :is(button,input,select,textarea,a,summary):focus-visible{outline:2px solid var(--gold-text);outline-offset:3px}
+ .kk-editorial button:disabled{opacity:.5;cursor:not-allowed}
+ .kk-editorial table{font-size:13px!important}.kk-editorial th{font-size:12px!important}
+ .kk-editorial .workspace{max-width:1600px;margin:auto}
+ .kk-editorial .kinkin-auth h1{font-family:Montserrat,Arial,sans-serif!important;text-align:center}
+ .kk-editorial .kinkin-auth h2{text-align:center}
+ .kk-editorial .share-overview svg{width:min(100%,340px);height:auto}
+ .kk-editorial .editorial-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:14px;margin:18px 0 24px}
+ .kk-editorial .editorial-kpi{padding:16px;background:var(--panel);border-top:2px solid var(--gold);border-bottom:1px solid var(--rule);min-width:0}
+ .kk-editorial .editorial-number{font:600 clamp(22px,2vw,30px)/1.2 Newsreader,Georgia,serif;overflow-wrap:anywhere}
+ .kk-editorial .editorial-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+ .kk-editorial .editorial-toolbar input,.kk-editorial .editorial-toolbar select{width:auto;max-width:100%}
+ .kk-editorial .editorial-button{padding:8px 14px;border:1px solid var(--rule);background:var(--raised);color:var(--ink);border-radius:5px}
+ .kk-editorial .trip-mobile{display:none}
+ @media(max-width:767px){.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kk-editorial .trip-mobile{display:grid;gap:10px}.kk-editorial .trip-table-wrap:not(.editing){display:none}}
+ `}</style>{children}</div></AppearanceContext.Provider>;
+}
+export default function App() {return <EditorialAppearance><AuthenticatedApp /></EditorialAppearance>;}
+function AuthenticatedApp() {
   const [session, setSession] = useState(null);
   const [ready, setReady] = useState(false);
   const [recovery, setRecovery] = useState(passwordLink);
