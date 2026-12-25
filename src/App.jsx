@@ -5299,14 +5299,25 @@ function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pe
 
 // Authentication grants access only after the database verifies owner membership.
 function AuthPanel({ children }) {
-  return <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", background: "#0c1420", color: "#e2e8f0", fontFamily: "Inter, sans-serif", padding: 24 }}>
-    <section style={{ width: "100%", maxWidth: 400, boxSizing: "border-box", background: "#111e2e", border: "1px solid #c8a86b44", borderRadius: 16, padding: 32 }}>
-      <header style={{ textAlign: "center", marginBottom: 28 }}>
-        <img src="/logo-light.png" alt="Kin Kin Trukindo logo" style={{ width: 140, maxWidth: "100%", background: "white", padding: 12, borderRadius: 10, boxSizing: "border-box" }} />
-        <h1 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: "clamp(18px, 5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "20px 0 6px", color: "#c8a86b" }}>KIN KIN TRUKINDO</h1>
-        <p style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, fontWeight: 500, margin: 0 }}>Admin Dashboard</p>
+  return <main className="kinkin-auth" style={{ minHeight: "100svh", boxSizing: "border-box", display: "grid", placeItems: "center", background: "#0c1420", color: "#e2e8f0", colorScheme: "dark", fontFamily: "Inter, sans-serif", padding: "24px 16px", textAlign: "left" }}>
+    <style>{`
+      .kinkin-auth h2 { color: #f1f5f9; font-family: Montserrat, sans-serif; font-size: 20px; font-weight: 700; line-height: 1.3; margin: 0 0 20px; text-align: center; }
+      .kinkin-auth form { display: grid; gap: 16px; }
+      .kinkin-auth form label { display: block; font-size: 13px; font-weight: 600; line-height: 1.5; }
+      .kinkin-auth form input { margin: 7px 0 0 !important; min-height: 46px; }
+      .kinkin-auth button { font-family: inherit; font-size: 14px; line-height: 1.4; min-height: 44px; box-sizing: border-box; }
+      .kinkin-auth form button { width: 100%; }
+      .kinkin-auth button:disabled { opacity: .6; cursor: not-allowed !important; }
+      .kinkin-auth :is(button, input, a):focus-visible { outline: 2px solid #e4c58a; outline-offset: 3px; }
+      .kinkin-auth [role="status"], .kinkin-auth [role="alert"] { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+    `}</style>
+    <section style={{ width: "100%", maxWidth: 420, boxSizing: "border-box", background: "#111e2e", border: "1px solid #c8a86b44", borderRadius: 16, padding: "clamp(20px, 5vw, 32px)", boxShadow: "0 16px 48px #0003" }}>
+      <header style={{ textAlign: "center", marginBottom: 26 }}>
+        <img src="/logo-light.png" alt="Kin Kin Trukindo logo" style={{ display: "block", margin: "0 auto", width: 96, maxWidth: "100%", background: "white", padding: 8, borderRadius: 10, boxSizing: "border-box" }} />
+        <h1 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "#c8a86b" }}>KIN KIN TRUKINDO</h1>
+        <p style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 13, fontWeight: 500, margin: 0, color: "#b8c5d6" }}>Admin Dashboard</p>
       </header>{children}
-      <div style={{ marginTop: 24 }}><CustomerWebsiteLink /></div>
+      <div style={{ marginTop: 22, paddingTop: 18, borderTop: "1px solid #ffffff18", textAlign: "center" }}><CustomerWebsiteLink /></div>
     </section>
   </main>;
 }
@@ -5342,12 +5353,16 @@ function LoginGate() {
     } catch (error) { setMessage(error.message); }
     finally { setBusy(false); setPassword(""); }
   }
-  return <AuthPanel><h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, fontWeight: 600, margin: "0 0 20px" }}>{reset ? "Reset Password" : "Log In"}</h2><form onSubmit={submit}>
+  return <AuthPanel><h2>{reset ? "Reset Password" : "Log In"}</h2><form onSubmit={submit}>
     <label>Email<input style={authInput} type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>
     {!reset && <label>Password<input style={authInput} type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} /></label>}
     <button style={authButton} disabled={busy}>{busy ? "Please wait…" : reset ? "Send reset link" : "Sign in"}</button>
     {message && <p role="status">{message}</p>}
-  </form>{!reset && <button type="button" disabled={busy} style={{ ...authButton, marginTop: 12 }} onClick={emailLink}>Email me a sign-in link</button>}<button disabled={busy} onClick={() => { setReset(!reset); setMessage(""); }} style={{ ...authButton, background: "transparent", color: "#c8a86b", paddingLeft: 0, marginTop: 12 }}>{reset ? "Back to sign in" : "Forgot password?"}</button></AuthPanel>;
+  </form>
+    <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+      {!reset && <button type="button" disabled={busy} style={{ ...authButton, width: "100%", background: "transparent", border: "1px solid #c8a86b88", color: "#e4c58a" }} onClick={emailLink}>Email me a sign-in link</button>}
+      <button type="button" disabled={busy} onClick={() => { setReset(!reset); setMessage(""); }} style={{ ...authButton, width: "100%", background: "transparent", color: "#e4c58a", padding: "8px 12px" }}>{reset ? "Back to sign in" : "Forgot password?"}</button>
+    </div></AuthPanel>;
 }
 function SetAccountPassword({ onComplete, onSignOut }) {
   const [password, setPassword] = useState("");
