@@ -314,11 +314,7 @@ VITE_SUPABASE_URL=https://ivybpomjhgfkrmfuxfsm.supabase.co
 VITE_SUPABASE_ANON_KEY=eyJ...
 ```
 
-**Deploy to production:**
-```bash
-vercel --prod
-# or just say "deploy" to the Claude Code assistant
-```
+**Deployments:** merge feature PRs into `staging`, verify the Vercel staging app, then open a promotion PR from `staging` into `main`. See [Staging and releases](docs/staging.md).
 
 **Seed initial data** (only needed on a fresh Supabase — safe to re-run):
 ```bash

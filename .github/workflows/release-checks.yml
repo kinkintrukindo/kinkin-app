@@ -1,0 +1,70 @@
+name: Release checks
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: App tests and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+        env:
+          VERCEL_ENV: preview
+          STAGING_SUPABASE_URL: https://kinkinci.supabase.co
+          STAGING_SUPABASE_ANON_KEY: ci-placeholder
+      - name: Check generated staging entry points
+        run: |
+          for page in index admin orders; do
+            grep -Fq '<title>Staging | ' "dist/$page.html"
+            grep -Fq 'name="robots" content="noindex, nofollow"' "dist/$page.html"
+          done
+
+  promotion:
+    name: Verify staging promotion
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Require the repository staging branch
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" || "$HEAD_BRANCH" != "staging" ]]; then
+            echo "::error::Open feature pull requests against staging. Only staging can be promoted to main."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Require the staged source and a ready deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --quiet "$HEAD_SHA" HEAD || {
+            echo "::error::The proposed production tree differs from staging. Merge main back into staging, deploy and verify it again."
+            exit 1
+          }
+
+          state="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" --jq '.statuses[] | select(.context == "Vercel" and ((.target_url // "") | startswith("https://vercel.com/info-95777617s-projects/kinkin-app/"))) | .state')"
+          if [[ "$state" != "success" ]]; then
+            echo "::error::This staging commit needs a successful Vercel deployment. Wait for Ready, then re-run this check."
+            exit 1
+          fi
