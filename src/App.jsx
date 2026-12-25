@@ -1,19 +1,65 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, createContext, useContext } from "react";
 import * as XLSX from "xlsx";
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from "recharts";
 import { createClient } from "@supabase/supabase-js";
 
+const invalidAuthLink = /error=|error_code=/.test(window.location.hash);
+const passwordLink = /type=(recovery|invite)/.test(window.location.hash);
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
+  import.meta.env.VITE_SUPABASE_ANON_KEY,
+  { auth: { storage: window.sessionStorage } }
 );
-const READ_ONLY = import.meta.env.VITE_READ_ONLY === "true";
 
 // ── Utility helpers ──────────────────────────────────────────────────────────
 const fmt = (n) =>
   new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(n || 0);
 
-const today = () => new Date().toISOString().slice(0, 10);
+function localDateKey(d = new Date()) {
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+}
+const today = () => localDateKey();
+function reportPeriodBounds(key, now = new Date()) {
+  const y = now.getFullYear(), m = now.getMonth(), end = localDateKey(now);
+  const date = (year, month, day) => localDateKey(new Date(year, month, day));
+  if (key === "thisMonth") return { from: date(y,m,1), to: end };
+  if (key === "lastMonth") return { from: date(y,m-1,1), to: date(y,m,0) };
+  if (key === "thisQuarter") return { from: date(y,Math.floor(m/3)*3,1), to: end };
+  if (key === "ytd") return { from: date(y,0,1), to: end };
+  if (key === "lastYear") return { from: date(y-1,0,1), to: date(y-1,11,31) };
+  return { from: "", to: "" };
+}
+function recordedCashSummary(kas, from, to) {
+  const valid = (k) => /^\d{4}-\d{2}-\d{2}$/.test(k.date || "") && ["in","out"].includes(k.type) && Number.isFinite(Number(k.amount)) && Number(k.amount) >= 0;
+  const dated = kas.filter(valid);
+  const signed = (k) => (k.type === "in" ? 1 : -1) * Number(k.amount);
+  const opening = from ? dated.filter(k => k.date < from).reduce((n,k) => n+signed(k),0) : 0;
+  const period = dated.filter(k => (!from || k.date >= from) && (!to || k.date <= to));
+  const inflows = period.filter(k => k.type === "in").reduce((n,k) => n+Number(k.amount),0);
+  const outflows = period.filter(k => k.type === "out").reduce((n,k) => n+Number(k.amount),0);
+  return { opening, inflows, outflows, net: inflows-outflows, closing: opening+inflows-outflows, excluded: kas.length-dated.length };
+}
+function recordedPosition(assets, capital, loans, loanPayments, kas, asOf) {
+  const through = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "") && d <= asOf;
+  const cash = recordedCashSummary(kas,"",asOf);
+  const fleetCost = assets.filter(a => through(a.purchaseDate)).reduce((n,a) => n+Number(a.purchasePrice || 0),0);
+  const ownerCapital = capital.filter(c => c.type === "capital" && through(c.date)).reduce((n,c) => n+Number(c.amount || 0),0);
+  const activeLoans = loans.filter(l => through(l.startDate));
+  const loanRecorded = activeLoans.reduce((n,l) => n+Number(l.principal || 0),0);
+  const loanInstallments = loanPayments.filter(p => through(p.date) && activeLoans.some(l => l.id === p.loanId)).reduce((n,p) => n+Number(p.amount || 0),0);
+  return { cash: cash.closing, fleetCost, ownerCapital, loanRecorded, loanInstallments, excludedCash: cash.excluded };
+}
+function scheduledLoanMonth(loan, key) {
+  const start = (loan.startDate || "").slice(0,7);
+  if (!/^\d{4}-\d{2}$/.test(start) || start > key) return false;
+  const [y,m] = start.split("-").map(Number), [ky,km] = key.split("-").map(Number);
+  const elapsed = (ky-y)*12+km-m, term = Number(loan.termMonths);
+  return !(Number.isFinite(term) && term > 0 && elapsed >= term);
+}
+function perTripMetrics(revenue, profit, trips) {
+  return { revenuePerTrip: trips.length ? revenue/trips.length : null, profitPerTrip: trips.length ? profit/trips.length : null };
+}
+
 
 function genId() {
   return Math.random().toString(36).slice(2, 9);
@@ -63,13 +109,256 @@ function parseCSV(text) {
 // Each trip can span multiple rows (sub-rows for extra LAIN-LAIN charges).
 // Returns { trips, expenses, truckPlate } — truckPlate is auto-detected.
 
+const importText = (value) => String(value ?? "").trim().toUpperCase().replace(/\s+/g, " ");
+function importTripKey(t) {
+  const base = `${t.date}|${importText(t.nopol)}`;
+  return t.contNo ? `CONT:${base}|${importText(t.contNo)}` : `ALT:${base}|${importText(t.destination)}|${importText(t.invNo)}`;
+}
+function importExpenseLabel(e) {
+  const label = importText(e.description);
+  return /^(DRIVER ALLOWANCE|SANGU)(\s|$)/.test(label) ? "SANGU" : label;
+}
+function importExpenseKey(e, withAmount = true) {
+  const date = e.expenseType === "driver" ? e.date : String(e.date).slice(0, 7);
+  return JSON.stringify([e.expenseType, date, importText(e.truck), importExpenseLabel(e), ...(withAmount ? [Number(e.amount)] : [])]);
+}
+function importTripValues(t) {
+  return JSON.stringify([t.date, t.invNo, t.destination, t.nopol, t.contNo, t.sangu, t.jual, t.total, t.profit, t.lainAmt, t.lainLabel, t.lainItems, t.sourceId || ""]);
+}
+function planMonthlyImport(trips, expenses, parsed) {
+  const byTrip = new Map();
+  for (const t of trips) {
+    const key = importTripKey(t);
+    if (!byTrip.has(key)) byTrip.set(key, []);
+    byTrip.get(key).push(t);
+  }
+  const seenTrips = new Set();
+  const seenTripIds = new Set();
+  const tripPlan = parsed.trips.map((t) => {
+    const key = importTripKey(t);
+    if (seenTrips.has(key)) throw new Error("Repeated trip in the sheet. Review its date, plate and container before importing.");
+    seenTrips.add(key);
+    if (t.sourceId && seenTripIds.has(t.sourceId)) throw new Error("Repeated trip ID in the sheet.");
+    seenTripIds.add(t.sourceId);
+    const byId = t.sourceId ? trips.filter((old) => old.sourceId === t.sourceId) : [];
+    const semantic = byTrip.get(key) || [];
+    if (t.sourceId && semantic.some((old) => old.sourceId && old.sourceId !== t.sourceId)) throw new Error("Trip identity conflicts with a different permanent ID.");
+    if (byId.length && semantic.some((old) => old.id !== byId[0].id)) throw new Error("Trip ID correction collides with another existing trip.");
+    const matches = byId.length ? byId : semantic;
+    if (matches.length > 1) throw new Error("Multiple existing trips match a sheet trip. Resolve the duplicates before importing.");
+    const before = matches[0];
+    if (before && before.date.slice(0, 7) !== t.date.slice(0, 7)) throw new Error("A trip ID moved between months. Reconcile both periods before importing.");
+    return { incoming: t, before, action: !before ? "add" : importTripValues(before) === importTripValues(t) ? "skip" : "update" };
+  });
+  const available = new Set(expenses.filter((e) => e.source === "import" || e._fpKey).map((e) => e.id));
+  const seenExpenseIds = new Set();
+  const expensePlan = parsed.expenses.map((e) => {
+    if (e.sourceId && seenExpenseIds.has(e.sourceId)) throw new Error("Repeated expense ID in the sheet.");
+    seenExpenseIds.add(e.sourceId);
+    const candidates = expenses.filter((old) => available.has(old.id));
+    const byId = e.sourceId ? expenses.filter((old) => old.sourceId === e.sourceId) : [];
+    const linked = byId.length ? byId : e._importLineKey ? candidates.filter((old) => old._importLineKey === e._importLineKey) : [];
+    if (byId.length && !available.has(byId[0].id)) throw new Error("Expense ID is claimed more than once.");
+    if (linked.length > 1) throw new Error("Multiple expenses match an imported line. Review duplicates before importing.");
+    const before = linked[0] || candidates.find((old) => !old._importLineKey && !old.sourceId && importExpenseKey(old) === importExpenseKey(e));
+    if (before) {
+      if (before.date.slice(0, 7) !== e.date.slice(0, 7)) throw new Error("An expense ID moved between months. Reconcile both periods before importing.");
+      available.delete(before.id);
+      return { incoming: e, before, action: expenseImportValues(before) === expenseImportValues(e) ? "skip" : "update" };
+    }
+    // Legacy keys omit containers and changed format over time. Do not guess which
+    // old line a changed amount belongs to, or silently append a second payment.
+    if (candidates.some((old) => !old._importLineKey && importExpenseKey(old, false) === importExpenseKey(e, false))) {
+      throw new Error(`Changed legacy expense needs review: ${e.date} ${e.truck} ${e.description}. Reconcile it before importing.`);
+    }
+    return { incoming: e, action: "add" };
+  });
+  return { tripPlan, expensePlan };
+}
+
+function validImportDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value || "") && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+function importNumber(value, label) {
+  if (value === "" || value == null || typeof value === "boolean" || !Number.isFinite(Number(value))) throw new Error(`${label} must be a number; blank is not zero.`);
+  return Number(value);
+}
+function importRows(rows, required, name) {
+  const headers = (rows[0] || []).map((x) => String(x).trim().toLowerCase());
+  if (new Set(headers).size !== headers.length || required.some((h) => !headers.includes(h))) throw new Error(`${name}: missing or duplicate column headers.`);
+  return rows.slice(1).map((r, i) => ({ r, i })).filter(({ r }) => r.some((v) => v !== "" && v != null)).map(({ r, i }) => ({ ...Object.fromEntries(headers.map((h, j) => [h, r[j] ?? ""])), _row: i + 2 }));
+}
+function readImportControls(sheets, month) {
+  const normalized = sheets.find((s) => importText(s.name) === "MONTH CONTROL");
+  if (normalized) {
+    const rows = importRows(normalized.rows, ["month", "holder_id", "coverage_through", "opening", "transfers", "spending", "closing"], "Month Control").filter((r) => r.month === month);
+    if (rows.length !== 1) throw new Error("Month Control requires exactly one row for the selected month.");
+    const row = rows[0];
+    return { month, holderId: row.holder_id, through: row.coverage_through, opening: row.opening, transfers: row.transfers, spending: row.spending, closing: row.closing, sourceRef: `Month Control!${row._row}` };
+  }
+  const kas = sheets.find((s) => importText(s.name) === "KAS");
+  if (!kas) return null;
+  const blocks = []; let block = null;
+  for (const [i, row] of kas.rows.entries()) {
+    if (importText(row[0]) === "TANGGAL" && importText(row[1]) === "KETERANGAN") { block = { rows: [], row: i + 1 }; blocks.push(block); }
+    else if (block && (importText(row[1]) === "KAS" || importText(row[1]).startsWith("SISA KAS") || importText(row[1]) === "PENGELUARAN")) block.rows.push({ row, index: i + 1 });
+  }
+  const date = (v) => typeof v === "number" ? new Date(Math.round((v - 25569) * 86400000)).toISOString().slice(0, 10) : String(v || "").slice(0, 10);
+  const matching = blocks.filter((b) => b.rows.some(({ row }) => date(row[0]).slice(0, 7) === month) && date(b.rows[0]?.row[0]).slice(0, 7) === month);
+  if (matching.length !== 1) throw new Error("KAS month cannot be identified uniquely from its transaction dates.");
+  const b = matching[0]; const opening = b.rows.find(({ row }) => importText(row[1]).startsWith("SISA KAS"));
+  const spends = b.rows.filter(({ row }) => importText(row[1]) === "PENGELUARAN");
+  if (spends.length !== 1) throw new Error("KAS needs one expense summary for this month.");
+  const transfers = b.rows.filter(({ row }) => importText(row[1]) === "KAS");
+  if (transfers.some(({ row }) => !validImportDate(date(row[0])) || date(row[0]).slice(0, 7) !== month)) throw new Error("KAS includes a transfer outside its month. Correct the source period before importing.");
+  const end = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate();
+  return { month, holderId: "", through: `${month}-${end}`, opening: opening ? Number(opening.row[2] || 0) - Number(opening.row[3] || 0) : 0, transfers: transfers.reduce((s, { row }) => s + importNumber(row[2], "KAS transfer"), 0), spending: spends[0].row[3] ?? "", closing: spends[0].row[4] ?? "", sourceRef: `KAS!D${spends[0].index}:E${spends[0].index}`, transferRows: transfers.map(({ row }) => ({ date: date(row[0]), amount: Number(row[2]) })) };
+}
+function parseStructuredImport(sheets, month) {
+  const find = (name) => sheets.find((s) => importText(s.name) === name);
+  if (!find("TRIPS") && !find("EXPENSES")) return null;
+  if (!find("TRIPS") || !find("EXPENSES")) throw new Error("Structured workbooks require both Trips and Expenses tables.");
+  const tripRows = importRows(find("TRIPS").rows, ["trip_id", "date", "invoice", "truck", "container", "destination", "revenue"], "Trips");
+  const expenseRows = importRows(find("EXPENSES").rows, ["expense_id", "date", "trip_id", "truck", "description", "category", "amount", "paid_by", "holder_id"], "Expenses");
+  for (const [rows, field] of [[tripRows, "trip_id"], [expenseRows, "expense_id"]]) {
+    const ids = new Set();
+    for (const r of rows) {
+      const id = String(r[field]).trim();
+      if (!id || ids.has(id)) throw new Error(`Missing or duplicate ${field} at row ${r._row}.`);
+      ids.add(id);
+      if (!validImportDate(r.date)) throw new Error(`Invalid ISO date at row ${r._row}. Use YYYY-MM-DD text.`);
+    }
+  }
+  const trips = tripRows.filter((r) => r.date.startsWith(month)).map((r) => ({ id: genId(), sourceId: String(r.trip_id).trim(), date: r.date, invNo: r.invoice, nopol: importText(r.truck), contNo: r.container, destination: r.destination, jual: importNumber(r.revenue, "Revenue"), source: "import", sourceRef: `Trips!${r._row}` }));
+  const expenses = expenseRows.filter((r) => r.date.startsWith(month)).map((r) => ({ id: genId(), sourceId: String(r.expense_id).trim(), tripSourceId: String(r.trip_id).trim(), date: r.date, truck: importText(r.truck), description: r.description, category: r.category || "Other", amount: importNumber(r.amount, "Expense amount"), paidBy: r.paid_by, holderId: String(r.holder_id).trim(), cashEntryId: r.cash_entry_id || "", expenseType: r.trip_id ? "driver" : r.truck ? "truck" : "overhead", source: "import", sourceRef: `Expenses!${r._row}` }));
+  for (const e of expenses) if (e.tripSourceId && !trips.some((t) => t.sourceId === e.tripSourceId)) throw new Error(`Expense ${e.sourceId} references a trip outside this import month or missing from Trips.`);
+  for (const t of trips) {
+    const linked = expenses.filter((e) => e.tripSourceId === t.sourceId);
+    if (linked.some((e) => e.date !== t.date || e.truck !== t.nopol)) throw new Error(`Driver expenses must have the trip date and truck: ${t.sourceId}.`);
+    t.sangu = 0; t.lainItems = linked.map((e) => ({ label: e.description, amount: e.amount }));
+    t.lainAmt = linked.reduce((s, e) => s + e.amount, 0); t.lainLabel = t.lainItems.map((x) => x.label).join(" + ");
+    t.total = t.lainAmt; t.profit = t.jual - t.total;
+  }
+  return { trips, expenses, structured: true, truckPlate: trips[0]?.nopol || "" };
+}
+function expenseImportValues(e) {
+  return JSON.stringify([importExpenseKey(e), e.date, e.description, e.category, e.sourceId || "", e.paidBy || "", e.holderId || "", e.cashEntryId || "", e.tripSourceId || ""]);
+}
+function buildImportReview({ trips, expenses, pettyTopups, kas, pettyHolders, assets, parsed, month, controls, holderId, importLogs, reason = "", acknowledged = false }) {
+  const errors = [], warnings = [];
+  let plan = { tripPlan: [], expensePlan: [] };
+  const active = pettyHolders.filter((h) => h.active);
+  const selected = holderId || controls?.holderId || (active.length === 1 ? active[0].id : "");
+  const prepared = { ...parsed, trips: parsed.trips.map((t) => ({ ...t })), expenses: parsed.expenses.map((e) => ({ ...e, paidBy: e.paidBy || (e.usePettyCash === false ? "main_cash" : "petty_cash"), holderId: e.paidBy === "petty_cash" ? (e.holderId || (!parsed.structured ? selected : "")) : !e.paidBy && e.usePettyCash !== false ? selected : "" })) };
+  const knownTrucks = new Set([...assets.filter((a) => a.nopol).map((a) => importText(a.nopol)), ...trips.map((t) => importText(t.nopol))].filter(Boolean));
+  if (!knownTrucks.size) errors.push("Configure the fleet before importing; unknown truck plates cannot be approved.");
+  if (controls?.holderId && controls.holderId !== selected) errors.push("Selected holder differs from Month Control.");
+  if (!active.some((h) => h.id === selected)) errors.push("Select an active petty-cash holder for this reconciliation.");
+  for (const t of prepared.trips) {
+    if (!validImportDate(t.date) || !t.date.startsWith(month)) errors.push(`Invalid or out-of-month trip date: ${t.date}.`);
+    if (!knownTrucks.has(importText(t.nopol))) errors.push(`Unknown truck: ${t.nopol || "blank"}. Correct the source or fleet.`);
+    if (![t.jual, t.total, t.profit].every(Number.isFinite) || t.jual < 0 || t.total < 0 || t.profit !== t.jual - t.total) errors.push("Trip revenue, costs and profit must be valid and reconcile.");
+  }
+  for (const e of prepared.expenses) {
+    if (!validImportDate(e.date) || !e.date.startsWith(month)) errors.push(`Invalid or out-of-month expense date: ${e.date}.`);
+    if (!Number.isFinite(e.amount) || e.amount <= 0) errors.push(`Expense must have a positive amount: ${e.description}.`);
+    if (e.truck && !knownTrucks.has(importText(e.truck))) errors.push(`Unknown truck: ${e.truck}. Correct the source or fleet.`);
+    if (!["petty_cash", "main_cash", "personal_advance"].includes(e.paidBy)) errors.push(`Choose paid_by for ${e.description}.`);
+    if (e.paidBy === "petty_cash" && e.holderId !== selected) errors.push(`Petty expense must belong to the selected holder: ${e.description}.`);
+    if (e.paidBy === "main_cash") {
+      const cash = kas.filter((k) => k.id === e.cashEntryId && k.type === "out" && k.amount === e.amount && k.date === e.date);
+      if (cash.length !== 1) errors.push(`Link an existing matching main-cash payment for ${e.description}.`);
+    }
+    if (e.paidBy === "personal_advance") warnings.push("Personal advances require reimbursement review; no petty-cash or main-cash payment will be created.");
+  }
+  const cashIds = prepared.expenses.filter((e) => e.cashEntryId).map((e) => e.cashEntryId);
+  if (new Set(cashIds).size !== cashIds.length) errors.push("A main-cash payment is linked to multiple imported expenses.");
+  try { plan = planMonthlyImport(trips, expenses, prepared); } catch (e) { errors.push(e.message); }
+  const projectedTrips = [...trips.map((t) => { const p = plan.tripPlan.find((p) => p.before?.id === t.id); return p?.action === "update" ? { ...t, ...p.incoming, id: t.id } : t; }), ...plan.tripPlan.filter((p) => p.action === "add").map((p) => p.incoming)];
+  const projectedExpenses = [...expenses.map((e) => { const p = plan.expensePlan.find((p) => p.before?.id === e.id); return p?.action === "update" ? { ...e, ...p.incoming, id: e.id } : e; }), ...plan.expensePlan.filter((p) => p.action === "add").map((p) => p.incoming)];
+  for (const p of plan.expensePlan) if (p.incoming.cashEntryId && (pettyTopups.some((t) => t.kasId === p.incoming.cashEntryId) || expenses.some((e) => e.id !== p.before?.id && e.cashEntryId === p.incoming.cashEntryId))) errors.push("Main-cash payment is already allocated to another expense or top-up.");
+  let amounts = null;
+  if (controls) try {
+    if (!validImportDate(controls.through) || !controls.through.startsWith(month)) throw new Error("Enter a coverage-through date within the selected month.");
+    const opening = importNumber(controls.opening, "Opening balance"), transfers = importNumber(controls.transfers, "Transfers"), spending = importNumber(controls.spending, "KAS spending"), closing = importNumber(controls.closing, "Closing balance");
+    if (transfers < 0 || spending < 0) throw new Error("Transfer and spending totals cannot be negative.");
+    const inPeriod = (x) => x.date?.startsWith(month) && x.date <= controls.through;
+    if ([...prepared.trips, ...prepared.expenses].some((x) => x.date > controls.through)) errors.push("Source rows extend beyond the declared coverage date.");
+    const matchesHolder = (e) => e.holderId === selected;
+    const sum = (a) => a.reduce((s, e) => s + Number(e.amount || 0), 0);
+    const priorOpening = sum(pettyTopups.filter((t) => t.holderId === selected && t.date < `${month}-01`)) - sum(expenses.filter((e) => matchesHolder(e) && e.date < `${month}-01`));
+    const transferRows = pettyTopups.filter((t) => t.holderId === selected && inPeriod(t));
+    const actualTransfers = sum(transferRows);
+    const beforeSpending = sum(expenses.filter((e) => matchesHolder(e) && inPeriod(e)));
+    const afterSpending = sum(projectedExpenses.filter((e) => matchesHolder(e) && inPeriod(e)));
+    const sourceSpending = sum(prepared.expenses.filter((e) => matchesHolder(e) && inPeriod(e)));
+    const afterClosing = priorOpening + actualTransfers - afterSpending;
+    amounts = { opening, priorOpening, transfers, actualTransfers, spending, sourceSpending, beforeSpending, afterSpending, closing, afterClosing, difference: afterClosing - closing };
+    if (opening + transfers - spending !== closing) errors.push("Source opening + transfers − spending does not equal source closing.");
+    if (opening !== priorOpening) errors.push("Source opening differs from the website's prior-period closing. Reconcile the earlier period first.");
+    if (actualTransfers !== transfers) errors.push("Source transfers differ from recorded petty top-ups. Record or reconcile transfers first.");
+    if (sourceSpending !== spending) errors.push("Source expense detail does not equal KAS spending. Resolve the source discrepancy before approval.");
+    if (afterSpending !== spending || afterClosing !== closing) errors.push("The resulting website balance or spending differs from the sheet. Review retained website records.");
+    const linkedIds = new Set();
+    for (const t of transferRows) {
+      const c = kas.filter((c) => c.id === t.kasId && c.type === "out" && c.date === t.date && c.amount === t.amount);
+      if (c.length !== 1 || linkedIds.has(t.kasId)) errors.push("A top-up is missing, sharing or differing from its linked main-cash entry.");
+      linkedIds.add(t.kasId);
+    }
+    if (controls.transferRows) {
+      const keys = (rows) => rows.map((t) => `${t.date}|${t.amount}`).sort().join(";");
+      if (keys(controls.transferRows) !== keys(transferRows)) errors.push("KAS transfer dates/amounts differ from website top-ups, even if their totals agree.");
+    }
+    const missingTrips = trips.filter((t) => inPeriod(t) && !plan.tripPlan.some((p) => p.before?.id === t.id));
+    const missingExpenses = expenses.filter((e) => matchesHolder(e) && inPeriod(e) && !plan.expensePlan.some((p) => p.before?.id === e.id));
+    if (missingTrips.length || missingExpenses.length) warnings.push(`${missingTrips.length} website trips and ${missingExpenses.length} holder expenses are absent from this upload and will be retained.`);
+    if (closing < 0) warnings.push("Negative closing balance: explain the advance, funding gap or timing difference.");
+  } catch (e) { errors.push(e.message); }
+  const priorApproval = importLogs.find((l) => l.monthYear === month && l.reconciliation?.holderId === selected && l.reconciliation?.amounts);
+  if (priorApproval && [...plan.tripPlan, ...plan.expensePlan].some((p) => p.action !== "skip")) warnings.push("This changes a previously reconciled month. Record a correction reason.");
+  const uniqueWarnings = [...new Set(warnings)];
+  return { errors: [...new Set(errors)], warnings: uniqueWarnings, plan, amounts, holderId: selected, projectedTrips, projectedExpenses, ready: !errors.length && acknowledged && (!uniqueWarnings.length || reason.trim().length >= 10) };
+}
+
+// Summarize the final, validated plan rather than the initial parse flags.
+function summarizeImportReview(review, parsed, controls) {
+  const { tripPlan, expensePlan } = review.plan;
+  const entries = [...tripPlan, ...expensePlan];
+  const complete = tripPlan.length === parsed.trips.length && expensePlan.length === parsed.expenses.length
+    && entries.length > 0 && entries.every((p) => ["add", "update", "skip"].includes(p.action));
+  const count = (action) => entries.filter((p) => p.action === action).length;
+  const added = count("add"), updated = count("update"), unchanged = count("skip");
+  const changes = added + updated;
+  const delta = (plan, field) => plan.filter((p) => p.action !== "skip").reduce((sum, p) => sum + Number(p.incoming[field] || 0) - Number(p.before?.[field] || 0), 0);
+  return {
+    complete, added, updated, unchanged, changes,
+    nothingToSave: complete && changes === 0 && !controls && review.errors.length === 0,
+    reconciliationOnly: complete && changes === 0 && !!controls,
+    revenueDelta: delta(tripPlan, "jual"), tripCostDelta: delta(tripPlan, "total"),
+    expenseDelta: delta(expensePlan, "amount"),
+  };
+}
+
+function selectMonthlyRows(sheets, monthYear) {
+  const candidates = sheets.filter(({ rows }) => rows.some((r) => importText(r[0]) === "NO" && importText(r[1]).includes("TANGGAL")));
+  const monthNames = ["JAN", "FEB", "MAR", "APR", "MEI", "JUNI", "JULI", "AGST", "SEPT", "OKT", "NOV", "DES"];
+  const [year, month] = monthYear.split("-");
+  const expected = `${monthNames[Number(month) - 1]} ${year}`;
+  const selected = candidates.filter((s) => importText(s.name) === expected);
+  if (selected.length === 1) return selected[0].rows;
+  if (candidates.length === 1) return candidates[0].rows;
+  throw new Error("Select the month matching a monthly trip tab, or use the structured workbook format.");
+}
+
 function parseMonthlySheet(rows, monthYear, holderId = "") {
   // Helper to parse currency strings like "  1,050,000 " -> 1050000
   const num = (v) => {
     if (v == null || v === "") return 0;
-    if (typeof v === "number") return v;
-    const cleaned = String(v).replace(/[^0-9.-]/g, "");
-    return cleaned === "" || cleaned === "-" ? 0 : Number(cleaned);
+    if (typeof v === "number") return importNumber(v, "Amount");
+    const text = String(v).trim().replace(/^Rp\.?\s*/i, "");
+    if (text === "-") return 0;
+    if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(text)) throw new Error(`Invalid or ambiguous amount: ${v}. Use numeric Excel cells.`);
+    return importNumber(text.replace(/,/g, ""), "Amount");
   };
   const str = (v) => (v == null ? "" : String(v).trim());
 
@@ -212,21 +501,22 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
 
   // Consolidate lainItems into a single lainLabel/lainAmt for backward compat
   for (const t of trips) {
-    const totalLain = t.lainItems.reduce((s, x) => s + x.amount, 0);
+    const totalLain = t.lainItems.reduce((s, x) => s + (Number(x.amount) || 0), 0);
     const labels = t.lainItems.filter((x) => x.label).map((x) => x.label).join(" + ");
     t.lainLabel = labels;
     t.lainAmt = totalLain;
+    t.total = t.sangu + totalLain;
+    t.profit = t.jual - t.total;
+    if (t.date && t.date.slice(0, 7) !== monthYear.slice(0, 7)) {
+      throw new Error(`Trip date ${t.date} is outside ${monthYear.slice(0, 7)}. Correct the sheet date or selected month.`);
+    }
+    if (!t.date) throw new Error("A trip date is missing. Fill it in the sheet before importing.");
     t.id = genId();
     t.source = "import";
   }
 
   // Emit driver cost expense entries (sangu + each lain item) for Expenses tab + petty cash tracking
-  // Fingerprints include contNo (unique per trip) so two different trips that happen to share the
-  // same date/truck/amount — e.g. two drivers each paid the same Sangu on the same day — don't collide
-  // and silently drop one of them as a "duplicate". Lain items also carry their index within the trip
-  // so repeated identical charges (e.g. two "TAMBAL BAN Rp 50,000" on the same trip) stay distinct too.
   for (const t of trips) {
-    const contKey = t.contNo ? String(t.contNo).trim().toUpperCase() : `NOCONT:${t.no}`;
     if (t.sangu > 0) {
       expenses.push({
         id: genId(),
@@ -238,11 +528,12 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
         truck: t.nopol,
         holderId: holderId || "unassigned",
         source: "import",
-        _fpKey: `DRIVER:${t.date}|SANGU|${t.nopol || ""}|${contKey}|${t.sangu}`,
+        _fpKey: `DRIVER:${t.date}|SANGU|${t.nopol || ""}|${t.sangu}`,
+        _importLineKey: `${importTripKey(t)}|SANGU`,
       });
     }
-    t.lainItems.forEach((item, idx) => {
-      if (!item.amount || item.amount <= 0) return;
+    for (const [itemIndex, item] of t.lainItems.entries()) {
+      if (!item.amount || item.amount <= 0) continue;
       expenses.push({
         id: genId(),
         date: t.date,
@@ -253,9 +544,10 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
         truck: t.nopol,
         holderId: holderId || "unassigned",
         source: "import",
-        _fpKey: `DRIVER:${t.date}|${(item.label || "LAIN").toUpperCase()}|${t.nopol || ""}|${contKey}|${idx}|${item.amount}`,
+        _fpKey: `DRIVER:${t.date}|${(item.label || "LAIN").toUpperCase()}|${t.nopol || ""}|${item.amount}`,
+        _importLineKey: `${importTripKey(t)}|LAIN|${itemIndex}|${importText(item.label || "Misc. Expense")}`,
       });
-    });
+    }
   }
 
   // ── Parse expenses section ──────────────────────────────────────────────
@@ -265,13 +557,6 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
     const cols = truckColumns.length > 0
       ? truckColumns
       : [{ plate: truckPlate, labelCol: 0, amtCol: 1 }, { plate: truckPlate, labelCol: 3, amtCol: 4 }];
-    // Occurrence counter per (monthYear, plate, label, amount) combo: two genuinely separate
-    // expenses that happen to share the same label + amount in the same month (e.g. two identical
-    // "TAMBAL BAN Rp 50,000" tire-patch charges) get distinct fingerprints instead of colliding and
-    // having the second one silently skipped as a "duplicate". A re-upload of the same file still
-    // regenerates the same sequence of occurrence indices in the same row order, so cross-import
-    // idempotency (skipping true duplicates) is preserved.
-    const occurrenceCount = {};
     for (let i = expStartIdx; i < endIdx; i++) {
       const row = rows[i];
       if (!row) continue;
@@ -282,9 +567,6 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
         const lu = label.toUpperCase();
         if (lu === "TOTAL" || lu === "KETERANGAN" || lu === "NOMINAL") continue;
         if (amt <= 0) continue;
-        const baseKey = `EXP:${monthYear}|${plate}|${lu}|${amt}`;
-        const occIdx = occurrenceCount[baseKey] || 0;
-        occurrenceCount[baseKey] = occIdx + 1;
         expenses.push({
           id: genId(),
           date: monthYear || new Date().toISOString().slice(0, 10),
@@ -294,7 +576,7 @@ function parseMonthlySheet(rows, monthYear, holderId = "") {
           truck: plate,
           expenseType: "truck",
           source: "import",
-          _fpKey: occIdx === 0 ? baseKey : `${baseKey}|${occIdx}`,
+          _fpKey: `EXP:${monthYear}|${plate}|${lu}|${amt}`,
         });
       }
     }
@@ -316,6 +598,30 @@ function categorizeExpense(desc) {
 
 
 
+function planTopupChange(topups, cashEntries, id, changes) {
+  const topup = topups.find((t) => t.id === id);
+  const linked = topup?.kasId ? cashEntries.filter((c) => c.id === topup.kasId) : [];
+  if (!topup || linked.length !== 1 || topups.some((t) => t.id !== id && t.kasId === topup.kasId)) {
+    throw new Error("This top-up needs its cash entry linked before editing or deleting.");
+  }
+  const cash = linked[0];
+  if (cash.type !== "out" || cash.date !== topup.date || Number(cash.amount) !== Number(topup.amount)) {
+    throw new Error("The top-up and cash entry differ. Reconcile them before editing or deleting.");
+  }
+  if (changes === null) return {
+    topups: topups.filter((t) => t.id !== id),
+    cashEntries: cashEntries.filter((c) => c.id !== cash.id),
+  };
+  const amount = Number(changes.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(changes.date || "")) {
+    throw new Error("Enter a valid date and a positive top-up amount.");
+  }
+  return {
+    topups: topups.map((t) => t.id === id ? { ...t, date: changes.date, amount, note: changes.note } : t),
+    cashEntries: cashEntries.map((c) => c.id === cash.id ? { ...c, date: changes.date, amount, description: changes.description } : c),
+  };
+}
+
 // ── XLSX download helper ──────────────────────────────────────────────────────
 function downloadExcel(filename, sheetData) {
   // sheetData: { sheetName: [[row],[row],...] }
@@ -330,49 +636,149 @@ function downloadExcel(filename, sheetData) {
 
 
 // ── Supabase persistence ──────────────────────────────────────────────────────
-const STORE_KEY = "kinkin_v1";
-
-async function loadState() {
-  try {
-    const { data, error } = await supabase
-      .from("kinkin_state")
-      .select("value")
-      .eq("key", STORE_KEY)
-      .single();
-    if (error || !data) return null;
-    return data.value;
-  } catch { return null; }
+// All persistence goes through one revision-checked database transaction.
+function createLedgerStorage(client) {
+  let closed = false;
+  let revision = null;
+  let lastSaved = null;
+  let queue = Promise.resolve();
+  let failure = null;
+  const serialize = (value) => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]])) : v);
+  return {
+    close() { closed = true; },
+    async load() {
+      if (closed) throw new Error("Session ended. Sign in again.");
+      const { data, error } = await client.rpc("kinkin_load_ledger");
+      if (error) throw new Error(error.message || "Unable to load the ledger");
+      if (!data?.value || !Number.isSafeInteger(data.revision)) throw new Error("Ledger migration is unavailable or returned an invalid revision.");
+      revision = data.revision;
+      lastSaved = serialize(data.value);
+      return data.value;
+    },
+    save(state) {
+      const snapshot = serialize(state);
+      const operation = queue.then(async () => {
+        if (closed) throw new Error("Session ended. Sign in again.");
+        if (failure) throw failure;
+        if (revision === null) throw new Error("Load the ledger before saving.");
+        if (snapshot === lastSaved) return;
+        const { data, error } = await client.rpc("kinkin_save_ledger", { p_state: JSON.parse(snapshot), p_expected_revision: revision });
+        if (error) throw new Error(error.code === "40001" ? "Another session changed the ledger. Export your unsaved work, then reload and reconcile it." : error.message || "Unable to save the ledger");
+        if (!Number.isSafeInteger(data) || data !== revision + 1) throw new Error("Save outcome is uncertain. Export your unsaved work and reload before continuing.");
+        revision = data;
+        lastSaved = snapshot;
+      }).catch((error) => { failure = error; throw error; });
+      // A failure stops later queued writes; no blind retry after an ambiguous response.
+      queue = operation.catch(() => {});
+      return operation;
+    },
+  };
 }
-
-async function saveState(state) {
-  const { error } = await supabase
-    .from("kinkin_state")
-    .upsert({ key: STORE_KEY, value: state, updated_at: new Date().toISOString() });
-  if (error) throw error;
-}
-
-
-
 // ── CATEGORY COLORS ────────────────────────────────────────────────────────────
 const CAT_COLOR = {
   // Truck / operational
-  Fuel: "#f59e0b",
-  Toll: "#60a5fa",
-  Repair: "#f87171",
+  Fuel: "var(--orange)",
+  Toll: "var(--blue)",
+  Repair: "var(--negative)",
   "Spare Parts": "#8b5cf6",
-  Garage: "#34d399",
+  Garage: "var(--positive)",
   // Overhead
-  Salary: "#ec4899",
+  Salary: "var(--pink)",
   "Office Rent": "#06b6d4",
   Utilities: "#14b8a6",
-  Admin: "#a78bfa",
+  Admin: "var(--purple)",
   Insurance: "#f43f5e",
   Marketing: "#fb923c",
   Other: "#6b7280",
 };
 
+// Chart-only palette; transaction tags and accounting categories are unchanged.
+const EXPENSE_CHART_COLORS = {
+  Salary: "var(--gold)",
+  "Prepaid Spareparts - Non Operating": "#638ca8",
+  Other: "#789783",
+  Admin: "#a69acb",
+  "Spare Parts": "#819fb5",
+  Repair: "#ce8c7e",
+  Garage: "#4cb39a",
+  "Prepaid Garage - Non Operating": "#8b9aab",
+  Toll: "#659bc8",
+  Tax: "#a4aab5",
+  Fuel: "#d6b46d",
+  "Unallocated expense — detail pending": "#77869a",
+  "Office Rent": "#9e8c75",
+  Utilities: "#7fb9b0",
+  Insurance: "#b88c9a",
+  Marketing: "#b3a475",
+  "Prepaid Others - Non Operating": "#9698b6",
+};
+function expenseChartShares(byCategory) {
+  const entries = Object.entries(byCategory).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = entries.reduce((sum, [, amount]) => sum + amount, 0);
+  const valid = total > 0 && entries.every(([, amount]) => Number.isFinite(amount) && amount >= 0);
+  let offset = 0;
+  const rows = entries.map(([category, amount]) => {
+    const pct = valid ? amount / total * 100 : 0;
+    const row = { category, amount, pct, offset, color: EXPENSE_CHART_COLORS[category] || "#8795a8" };
+    offset += pct;
+    return row;
+  });
+  return { total, rows, valid };
+}
+
+function ExpenseBreakdownChart({ byCategory, title = "Expense Breakdown by Category", marginBottom = 0 }) {
+  const { total, rows, valid } = expenseChartShares(byCategory);
+  const largest = rows[0];
+  const [selected,setSelected]=useState(null);
+  const active=rows.find(row=>row.category===selected);
+  const compactTotal = total >= 1000000000 ? `${(total / 1000000000).toFixed(2)}B` : total >= 1000000 ? `${(total / 1000000).toFixed(1)}M` : total >= 1000 ? `${(total / 1000).toFixed(1)}K` : String(total);
+  return <section className="expense-chart-panel" style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
+    <style>{`
+      .expense-share-chart { display: grid; grid-template-columns: minmax(0,1fr); align-items: center; gap: 24px; }
+      .expense-share-chart .share-overview { display: grid; justify-items: center; align-content: center; gap: 14px; min-width:0; }
+      .expense-share-chart .share-list { min-width: 0; display: grid; gap: 12px; }
+      .expense-share-chart .share-label { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; line-height: 1.5; }
+      .expense-share-chart .share-name { display: flex; align-items: baseline; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
+      .expense-share-chart .share-values { display: flex; gap: 8px; align-items: baseline; margin-left: auto; font-variant-numeric: tabular-nums; }
+      .expense-share-chart .share-track { position: relative; height: 6px; border-radius: 4px; background: var(--track); overflow: hidden; }
+      .expense-share-chart .share-track::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), var(--rule) calc(25% - 1px), var(--rule) 25%); }
+      .expense-share-chart .share-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+    `}</style>
+    <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 6, letterSpacing: 0.7, textTransform: "none", fontWeight: 700 }}>{title}</h3>
+    <p style={{ color: "var(--muted)", fontSize: 11, marginBottom: 18 }}>Share of recorded expense ledger rows · 0–100% scale. Includes any recorded cost mirrors or transfers; not a P&L total.</p>
+    {!rows.length ? <p style={{ color: "var(--muted)", fontSize: 13 }}>No expenses for this period.</p> : <div className="expense-share-chart">
+      <div className="share-overview">
+        {valid && <svg role="img" aria-label={`Expense distribution, total ${fmt(total)}`} width="340" height="340" viewBox="0 0 200 200" style={{ maxWidth: "100%", flexShrink: 0 }}>
+          <circle cx="100" cy="100" r="77" fill="none" stroke="var(--track)" strokeWidth="28" />
+          {rows.filter((row) => row.pct > 0).map((row) => <circle key={row.category} cx="100" cy="100" r="77" fill="none" stroke={row.color} strokeWidth={active?.category===row.category?33:28} opacity={!active||active.category===row.category?1:.25} pathLength="100" strokeDasharray={`${row.pct} ${Math.max(0, 100 - row.pct)}`} strokeDashoffset={-row.offset} transform="rotate(-90 100 100)"><title>{row.category}: {fmt(row.amount)} ({row.pct.toFixed(1)}%)</title></circle>)}
+          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="var(--muted)" fontFamily="Source Sans 3">{active ? "Category Share" : "Total Expenses"}</text>
+          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="var(--ink)" fontWeight="600" fontFamily="Newsreader, Georgia, serif">{active ? active.pct.toFixed(1)+"%" : compactTotal}</text>
+        </svg>}
+        <div style={{ minWidth: 0, width:"100%", maxWidth:340, overflowWrap: "anywhere" }}>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>Total Expenses</div>
+          <div style={{ fontSize: 15, fontWeight: 700, color: "var(--ink)", margin: "3px 0 12px" }}>{fmt(total)}</div>
+          {valid && <div style={{fontSize:12,marginBottom:10}}>Top 3: {rows.slice(0,3).reduce((n,r)=>n+r.pct,0).toFixed(1)}% of total</div>}
+          {active && <div>{active.category}: {fmt(active.amount)}</div>}
+          {valid && largest && <><div style={{ fontSize: 11, color: "var(--muted)" }}>Largest Category</div><div style={{ fontSize: 24, fontWeight: 700, color: "var(--gold-text)", lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "var(--ink)" }}>{largest.category}</div></>}
+        </div>
+      </div>
+      <div className="share-list">
+        {!valid && <p style={{ fontSize: 12, color: "var(--muted)" }}>Percentage chart unavailable for non-positive totals or negative categories.</p>}
+        {valid && <div className="share-axis">{[0,25,50,75,100].map((tick) => <span key={tick}>{tick}%</span>)}</div>}
+        {rows.map((row) => <div key={row.category} role="button" tabIndex={0} aria-pressed={active?.category===row.category} onClick={()=>setSelected(v=>v===row.category?null:row.category)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(v=>v===row.category?null:row.category);}}} style={{cursor:"pointer",padding:"5px 4px",borderRadius:4,background:active?.category===row.category?"var(--raised)":"transparent"}}>
+          <div className="share-label">
+            <span className="share-name"><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: 2, background: row.color, flexShrink: 0 }} /><span style={{ color: "var(--ink)" }}>{row.category}</span></span>
+            <span className="share-values"><strong style={{ color: "var(--ink)", fontWeight: 600 }}>{fmt(row.amount)}</strong>{valid && <span style={{ color: "var(--muted)", minWidth: 42, textAlign: "right" }}>{row.pct.toFixed(1)}%</span>}</span>
+          </div>
+          {valid && <div className="share-track" style={{ marginTop: 5 }} role="img" aria-label={`${row.category}: ${row.pct.toFixed(1)}% of total expenses`}><div style={{ width: `${row.pct}%`, height: "100%", borderRadius: 4, background: row.color, transition: "width .4s" }} /></div>}
+        </div>)}
+      </div>
+    </div>}
+  </section>;
+}
+
 const TRUCK_CATEGORIES = ["Fuel", "Toll", "Repair", "Spare Parts", "Garage", "Other"];
-const OVERHEAD_CATEGORIES = ["Salary", "Office Rent", "Utilities", "Admin", "Insurance", "Marketing", "Other"];
+const OVERHEAD_CATEGORIES = ["Salary", "Office Rent", "Utilities", "Admin", "Tax", "Insurance", "Marketing", "Prepaid Spareparts - Non Operating", "Prepaid Garage - Non Operating", "Prepaid Others - Non Operating", "Other"];
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MAIN APP
@@ -388,7 +794,8 @@ const TABS = [
   { key: "settings",  label: "Settings",        short: "Opts" },
 ];
 
-function KinKinApp() {
+function KinKinApp({ session, onSignOut, member }) {
+  const storage = useRef(null);
   const [tab, setTab] = useState("dashboard");
   const isMobile = useIsMobile();
   const [trips, setTrips] = useState([]);
@@ -401,6 +808,7 @@ function KinKinApp() {
   const [importLogs, setImportLogs] = useState([]);
   const [pettyHolders, setPettyHolders] = useState([]);
   const [pettyTopups, setPettyTopups] = useState([]);
+  const [loanMonthOverrides, setLoanMonthOverrides] = useState({}); // { "YYYY-MM": ["loanId1", ...] }
   const [uploadModal, setUploadModal] = useState(null); // { file, fileName, monthYear }
   const [confirmModal, setConfirmModal] = useState(null); // { title, message, onConfirm }
   const [toast, setToast] = useState(null);
@@ -411,7 +819,8 @@ function KinKinApp() {
   const [deleteGuardErr, setDeleteGuardErr] = useState(false);
   const [activityLog, setActivityLog] = useState([]);
   const [cashBackfillDone, setCashBackfillDone] = useState(false);
-  const [appPassword, setAppPassword] = useState(APP_PASSWORD);
+  const [storageError, setStorageError] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving" | "error"
   const [fabOpen, setFabOpen] = useState(false);
   const [fabMode, setFabMode] = useState(null); // "cash-in"|"cash-out"|"expense"|"trip"
@@ -421,7 +830,11 @@ function KinKinApp() {
   const _skipSave = useRef(true);
 
   useEffect(() => {
-    loadState().then((saved) => {
+    const currentStorage = createLedgerStorage(supabase);
+    storage.current = currentStorage;
+    let active = true;
+    currentStorage.load().then((saved) => {
+      if (!active) return;
       if (saved) {
         setTrips(saved.trips ?? []);
         setExpenses(saved.expenses ?? []);
@@ -432,15 +845,15 @@ function KinKinApp() {
         setImportLogs(saved.importLogs ?? []);
         setPettyHolders(saved.pettyHolders ?? []);
         setPettyTopups(saved.pettyTopups ?? []);
+        setLoanMonthOverrides(saved.loanMonthOverrides ?? {});
         setActivityLog(saved.activityLog ?? []);
         setCashBackfillDone(saved.cashBackfillDone ?? false);
-        if (saved.appPassword) { setAppPassword(saved.appPassword); _runtimePassword = saved.appPassword; }
 
         // One-time migration: create kas "out" entries for historical manually-added
         // truck and overhead expenses that were logged before the cash-deduction fix.
         const existingKas = saved.kas ?? [];
         const existingExpenses = saved.expenses ?? [];
-        if (!saved.cashBackfillDone && !READ_ONLY) {
+        if (!saved.cashBackfillDone) {
           const manual = existingExpenses.filter(
             (e) => (e.expenseType === "truck" || e.expenseType === "overhead") && e.source !== "import"
           );
@@ -467,35 +880,25 @@ function KinKinApp() {
       }
       _skipSave.current = false;
       setAppLoading(false);
+    }).catch((error) => {
+      if (!active) return;
+      setStorageError(error.message);
+      setLoadFailed(true);
+      setAppLoading(false);
     });
+    return () => { active = false; currentStorage.close(); };
   }, []);
-
-  // Keep module-level ref in sync so LoginGate always reads the current password
-  useEffect(() => { _runtimePassword = appPassword; }, [appPassword]);
 
   // Auto-save whenever any data changes
   useEffect(() => {
     if (_skipSave.current) return;
-    if (READ_ONLY) {
-      setSaveStatus("read-only");
-      return;
-    }
     setSaveStatus("saving");
-    saveState({ trips, expenses, kas, capital, loans, assets, loanPayments, importLogs, pettyHolders, pettyTopups, activityLog, cashBackfillDone, appPassword })
+    storage.current.save({ trips, expenses, kas, capital, loans, assets, loanPayments, importLogs, pettyHolders, pettyTopups, activityLog, cashBackfillDone, loanMonthOverrides })
       .then(() => setSaveStatus("saved"))
-      .catch(() => setSaveStatus("error"));
-  }, [trips, expenses, kas, capital, loans, assets, loanPayments, importLogs, pettyHolders, pettyTopups, activityLog, cashBackfillDone, appPassword]);
+      .catch((error) => { setSaveStatus("error"); setStorageError(error.message); });
+  }, [trips, expenses, kas, capital, loans, assets, loanPayments, importLogs, pettyHolders, pettyTopups, activityLog, cashBackfillDone, loanMonthOverrides]);
 
   // Step 1: User picks a file — open modal asking for month/year
-  // ── Fingerprint for deduplication — container # is physically unique ────────
-  const fingerprint = (t) => {
-    const cn = t.contNo != null ? String(t.contNo).trim() : "";
-    if (cn) return `CONT:${t.date}|${cn.toUpperCase()}`;
-    const np = String(t.nopol || "").toUpperCase();
-    const ds = String(t.destination || "").toUpperCase();
-    return `ALT:${t.date}|${np}|${ds}|${t.jual}`;
-  };
-
   const handleGlobalImport = (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -510,28 +913,26 @@ function KinKinApp() {
     if (!uploadModal) return;
     const { file, monthYear } = uploadModal;
     setImporting(true);
+    setUploadModal((current) => ({ ...current, error: "" }));
     try {
       const data = await file.arrayBuffer();
       const fileName = file.name.toLowerCase();
       let allRows = [];
+      let sheets = [];
 
       if (fileName.endsWith(".csv")) {
         const text = new TextDecoder().decode(data);
         allRows = parseCSV(text);
       } else {
         const wb = XLSX.read(data, { type: "array" });
-        for (const sheetName of wb.SheetNames) {
-          const ws = wb.Sheets[sheetName];
-          const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
-          if (rows.length > 0) {
-            allRows = rows;
-            break;
-          }
-        }
+        sheets = wb.SheetNames.map((name) => ({ name, rows: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "" }) }));
       }
 
       const monthDate = monthYear + "-01";
-      const result = parseMonthlySheet(allRows, monthDate);
+      const structured = parseStructuredImport(sheets, monthYear);
+      if (!structured && sheets.length) allRows = selectMonthlyRows(sheets, monthYear);
+      const result = structured || parseMonthlySheet(allRows, monthDate);
+      const controls = readImportControls(sheets, monthYear);
 
       if (result.trips.length === 0 && result.expenses.length === 0) {
         showToast("No trips or expenses found in this file", "error");
@@ -544,134 +945,104 @@ function KinKinApp() {
         if (!t.date) t.date = monthDate;
       }
 
-      // Mark duplicates at preview time so the user can see what's new vs already imported
-      const previewExistingByFp = new Map(trips.map((t) => [fingerprint(t), t]));
-      const previewExpFp = new Set();
-      for (const e of expenses.filter((e) => e._fpKey)) {
-        previewExpFp.add(e._fpKey);
-        const parts = e._fpKey.split("|");
-        if (parts.length === 3 && e.truck) previewExpFp.add(`${parts[0]}|${e.truck}|${parts[1]}|${parts[2]}`);
-      }
-
+      let tripPlan, expensePlan;
+      try { ({ tripPlan, expensePlan } = planMonthlyImport(trips, expenses, result)); }
+      catch { tripPlan = result.trips.map((incoming) => ({ incoming, action: "review" })); expensePlan = result.expenses.map((incoming) => ({ incoming, action: "review" })); }
       setUploadModal({
-        ...uploadModal,
-        previewReady: true,
+        ...uploadModal, previewReady: true, controls, acknowledged: false, reason: "", error: "",
         parsed: {
           ...result,
-          trips: result.trips.map((t) => ({ ...t, _isDuplicate: previewExistingByFp.has(fingerprint(t)) })),
-          expenses: result.expenses.map((e) => ({ ...e, usePettyCash: true, _isDuplicate: e._fpKey ? previewExpFp.has(e._fpKey) : false })),
+          trips: tripPlan.map(({ incoming, before, action }) => ({ ...incoming, _isDuplicate: action === "skip", _importAction: action, _previousTotal: before?.total })),
+          expenses: expensePlan.map(({ incoming, action }) => ({ ...incoming, usePettyCash: incoming.paidBy ? incoming.paidBy === "petty_cash" : true, _isDuplicate: action === "skip", _importAction: action })),
         },
       });
     } catch (err) {
+      setUploadModal((current) => ({ ...current, error: err.message }));
       showToast("Import failed: " + err.message, "error");
     }
     setImporting(false);
   };
 
+  const importReview = uploadModal?.previewReady ? buildImportReview({
+    trips, expenses, pettyTopups, kas, pettyHolders, assets, parsed: uploadModal.parsed,
+    month: uploadModal.monthYear, controls: uploadModal.controls, holderId: uploadModal.holderId,
+    importLogs, reason: uploadModal.reason, acknowledged: uploadModal.acknowledged,
+  }) : null;
+
   // Step 3: User confirms preview — actually commit + create log entry
   const confirmGlobalImport = () => {
-    if (READ_ONLY) { showToast("Staging is read-only; imports cannot be saved.", "error"); return; }
     if (!uploadModal || !uploadModal.parsed) return;
     const { parsed, monthYear, fileName } = uploadModal;
 
-    // ── Deduplicate trips against existing ────────────────────────────────────
-    // A later re-upload sometimes carries cost data (Sangu / Lain-Lain) that was missing or
-    // incomplete when the trip was first imported. Rather than silently dropping that improved
-    // data as a "duplicate" (which leaves the trip's total/profit permanently stale even though the
-    // correct driver-cost expense entries get added), patch the existing trip in place whenever the
-    // re-parsed version reports a higher total cost.
-    const existingByFp = new Map(trips.map((t) => [fingerprint(t), t]));
-    const newTrips = [];
-    const patchedTrips = new Map(); // existing trip id -> patched fields
-    for (const t of parsed.trips) {
-      const existing = existingByFp.get(fingerprint(t));
-      if (!existing) {
-        newTrips.push(t);
-      } else if (t.total > existing.total) {
-        patchedTrips.set(existing.id, {
-          sangu: t.sangu, lainItems: t.lainItems, lainLabel: t.lainLabel, lainAmt: t.lainAmt,
-          total: t.total, profit: t.jual - t.total,
-        });
-      }
-    }
-    const skippedCount = parsed.trips.length - newTrips.length - patchedTrips.size;
+    const review = buildImportReview({ trips, expenses, pettyTopups, kas, pettyHolders, assets, parsed, month: monthYear, controls: uploadModal.controls, holderId: uploadModal.holderId, importLogs, reason: uploadModal.reason, acknowledged: uploadModal.acknowledged });
+    const summary = summarizeImportReview(review, parsed, uploadModal.controls);
+    // A routine identical upload is a true no-op: no transaction, log or activity writes.
+    // A workbook with cash controls can still intentionally record reconciliation.
+    if (summary.nothingToSave) { setUploadModal(null); return; }
+    if (!review.ready || !summary.complete) { showToast("Resolve the listed issues and confirm your review before saving.", "error"); return; }
+    const plan = review.plan;
+    const clean = ({ _isDuplicate, _importAction, _previousTotal, usePettyCash, ...value }) => {
+      void _isDuplicate; void _importAction; void _previousTotal; void usePettyCash;
+      return value;
+    };
+    const newTrips = plan.tripPlan.filter((p) => p.action === "add").map((p) => clean(p.incoming));
+    const tripUpdates = plan.tripPlan.filter((p) => p.action === "update").map((p) => ({
+      before: p.before, after: { ...p.before, ...clean(p.incoming), id: p.before.id },
+    }));
+    const expenseUpdates = plan.expensePlan.filter((p) => p.action === "update").map((p) => ({
+      before: p.before, after: { ...p.before, ...clean(p.incoming), id: p.before.id },
+    }));
+    const newExpenses = plan.expensePlan.filter((p) => p.action === "add").map((p) => p.incoming);
+    const skippedCount = plan.tripPlan.filter((p) => p.action === "skip").length;
+    const skippedExpCount = plan.expensePlan.filter((p) => p.action === "skip").length;
 
-    // ── Deduplicate expenses against existing ─────────────────────────────────
-    // Build the set of existing keys, and also derive the new-format equivalent
-    // for expenses that were saved with the old key format (no plate in key),
-    // so re-uploading a month doesn't create duplicates for already-imported rows.
-    const existingExpFp = new Set();
-    for (const e of expenses.filter((e) => e._fpKey)) {
-      existingExpFp.add(e._fpKey);
-      // Old format: EXP:{date}|{LABEL}|{amt}  (3 pipe-separated parts)
-      // New format: EXP:{date}|{plate}|{LABEL}|{amt}  (4 parts)
-      // If old format and we have a truck plate, also register the new-format key
-      const parts = e._fpKey.split("|");
-      if (parts.length === 3 && e.truck) {
-        existingExpFp.add(`${parts[0]}|${e.truck}|${parts[1]}|${parts[2]}`);
-      }
-    }
-    const newExpenses = parsed.expenses.filter((e) => {
-      if (!e._fpKey) return true;
-      if (existingExpFp.has(e._fpKey)) return false;
-      existingExpFp.add(e._fpKey);
-      return true;
-    });
-    const skippedExpCount = parsed.expenses.length - newExpenses.length;
-
-    // Assign holderId based on per-expense usePettyCash flag set in the preview
-    const activeHolders = pettyHolders.filter((h) => h.active);
-    const autoHolderId = activeHolders.length === 1 ? activeHolders[0].id : "unassigned";
-    const taggedExpenses = newExpenses.map((e) => {
-      if (e.source !== "import") return e;
-      const { usePettyCash: _flag, ...rest } = e;
-      return { ...rest, holderId: _flag !== false ? autoHolderId : "" };
-    });
+    const taggedExpenses = newExpenses.map((e) => clean(e));
 
     const tripIds = newTrips.map((t) => t.id);
     const expenseIds = taggedExpenses.map((e) => e.id);
 
-    const mergedTrips = trips.map((t) => (patchedTrips.has(t.id) ? { ...t, ...patchedTrips.get(t.id) } : t));
-    setTrips([...mergedTrips, ...newTrips]);
-    setExpenses([...expenses, ...taggedExpenses]);
+    setTrips([...trips.map((t) => tripUpdates.find((u) => u.before.id === t.id)?.after || t), ...newTrips]);
+    setExpenses([...expenses.map((e) => expenseUpdates.find((u) => u.before.id === e.id)?.after || e), ...taggedExpenses]);
 
-    // Sheet expenses (driver costs + pengeluaran tambahan) are paid by Martha
-    // from her petty cash — they do NOT touch the main cash balance directly.
-    // Main cash only reduces when Martha receives a top-up from the Cash tab.
+    // Imports classify expenses and reference existing payments; they never create cash movements.
     const kasIds = [];
 
     const log = {
       id: genId(),
       importedAt: new Date().toISOString(),
+      reconciliation: { status: review.amounts ? "reconciled" : "not_reconciled", holderId: review.holderId, controls: uploadModal.controls, amounts: review.amounts, reason: uploadModal.reason || "", warnings: review.warnings, sourceFormat: parsed.structured ? "structured-v1" : "legacy", acknowledged: true },
       fileName,
       monthYear,
       truckPlate: parsed.truckPlate || "—",
       tripIds,
       expenseIds,
+      tripUpdates,
+      expenseUpdates,
       kasIds,
       summary: {
         tripCount: newTrips.length,
-        patchedTrips: patchedTrips.size,
+        updatedTripCount: tripUpdates.length,
+        updatedExpenseCount: expenseUpdates.length,
         skippedDuplicates: skippedCount,
         expenseCount: newExpenses.length,
         skippedExpenses: skippedExpCount,
         totalRevenue: newTrips.reduce((s, t) => s + t.jual, 0),
         totalCosts: newTrips.reduce((s, t) => s + t.total, 0),
-        totalExpenses: newExpenses.reduce((s, e) => s + e.amount, 0),
+        totalExpenses: newExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0),
       },
     };
     setImportLogs([log, ...importLogs]);
-    const patchNote = patchedTrips.size > 0 ? `, ${patchedTrips.size} trips updated with corrected costs` : "";
-    logActivity("import", "import", `Imported ${fileName} — ${newTrips.length} trips, ${taggedExpenses.length} expenses${patchNote}`);
+    logActivity("import", "import", `Imported ${fileName} — ${newTrips.length} new trips, ${taggedExpenses.length} new expenses, ${tripUpdates.length} updated trips, ${expenseUpdates.length} updated expenses`);
 
     const parts = [];
     if (newTrips.length > 0)    parts.push(`${newTrips.length} trips`);
     if (newExpenses.length > 0) parts.push(`${newExpenses.length} expenses`);
-    if (patchedTrips.size > 0)  parts.push(`${patchedTrips.size} trips corrected`);
+    if (tripUpdates.length) parts.push(`${tripUpdates.length} trips updated`);
+    if (expenseUpdates.length) parts.push(`${expenseUpdates.length} expenses updated`);
     const skips = [];
     if (skippedCount > 0)    skips.push(`${skippedCount} duplicate trips skipped`);
     if (skippedExpCount > 0) skips.push(`${skippedExpCount} duplicate expenses skipped`);
-    const msg = `✅ Imported: ${parts.join(" + ")}${skips.length ? ` (${skips.join(", ")})` : ""}`;
+    const msg = summary.reconciliationOnly ? "Cash reconciliation saved. No transaction changes." : `✅ Imported: ${parts.join(" + ")}${skips.length ? ` (${skips.join(", ")})` : ""}`;
     showToast(msg);
     setUploadModal(null);
   };
@@ -683,17 +1054,21 @@ function KinKinApp() {
 
   // Undo a specific import — delete all trips and expenses tied to that log
   const undoImport = (logId) => {
-    if (READ_ONLY) { showToast("Staging is read-only; imports cannot be changed.", "error"); return; }
     const log = importLogs.find((l) => l.id === logId);
     if (!log) return;
     setConfirmModal({
       title: "Delete this import?",
-      message: `This will remove all ${log.summary.tripCount} trips and ${log.summary.expenseCount} expenses from this import.`,
+      message: `Remove ${log.summary.tripCount} added trips and ${log.summary.expenseCount} added expenses, and restore ${(log.tripUpdates || []).length} trip and ${(log.expenseUpdates || []).length} expense corrections.`,
       details: `File: ${log.fileName}\nPeriod: ${log.monthYear}`,
       warning: "This cannot be undone.",
       onConfirm: () => {
-        setTrips(trips.filter((t) => !log.tripIds.includes(t.id)));
-        setExpenses(expenses.filter((e) => !log.expenseIds.includes(e.id)));
+        const tripUpdates = log.tripUpdates || [];
+        const expenseUpdates = log.expenseUpdates || [];
+        const changed = tripUpdates.some((u) => JSON.stringify(trips.find((t) => t.id === u.after.id)) !== JSON.stringify(u.after))
+          || expenseUpdates.some((u) => JSON.stringify(expenses.find((e) => e.id === u.after.id)) !== JSON.stringify(u.after));
+        if (changed) { showToast("Some corrected records changed after this import. Review them before undoing.", "error"); return; }
+        setTrips(trips.filter((t) => !log.tripIds.includes(t.id)).map((t) => tripUpdates.find((u) => u.after.id === t.id)?.before || t));
+        setExpenses(expenses.filter((e) => !log.expenseIds.includes(e.id)).map((e) => expenseUpdates.find((u) => u.after.id === e.id)?.before || e));
         if (log.kasIds?.length) setKas(kas.filter((k) => !log.kasIds.includes(k.id)));
         setImportLogs(importLogs.filter((l) => l.id !== logId));
         logActivity("undo", "import", `Undone import: ${log.fileName}`);
@@ -713,80 +1088,74 @@ function KinKinApp() {
   };
 
   const resetAll = () => {
-    if (READ_ONLY) { showToast("Staging is read-only; production data cannot be reset.", "error"); return; }
     setTrips([]); setExpenses([]); setKas([]); setCapital([]); setLoans([]);
     setAssets([]); setLoanPayments([]); setImportLogs([]); setPettyTopups([]);
     setActivityLog([]);
   };
 
   const guardedDelete = (message, onConfirm) => {
-    if (READ_ONLY) { showToast("Staging is read-only; records cannot be deleted.", "error"); return; }
     setDeleteGuard({ message, onConfirm });
     setDeleteGuardCode("");
     setDeleteGuardErr(false);
   };
 
-  const rejectMutation = () => showToast("Staging is read-only; production data cannot be changed.", "error");
-  const protectedSetter = (setter) => READ_ONLY ? rejectMutation : setter;
-  const protectedSetTrips = protectedSetter(setTrips);
-  const protectedSetExpenses = protectedSetter(setExpenses);
-  const protectedSetKas = protectedSetter(setKas);
-  const protectedSetCapital = protectedSetter(setCapital);
-  const protectedSetLoans = protectedSetter(setLoans);
-  const protectedSetAssets = protectedSetter(setAssets);
-  const protectedSetLoanPayments = protectedSetter(setLoanPayments);
-  const protectedSetPettyHolders = protectedSetter(setPettyHolders);
-  const protectedSetPettyTopups = protectedSetter(setPettyTopups);
-  const protectedSetAppPassword = protectedSetter(setAppPassword);
-
   // ── Aggregates ──────────────────────────────────────────────────────────────
   const totalRevenue = trips.reduce((s, t) => s + t.jual, 0);
-  // Net profit uses trip-level grossProfit, which already nets out driver/Sangu costs (see trip.profit
-  // below). So totalExpenses here must exclude "driver" to avoid subtracting those costs twice.
-  // It must also exclude "petty" — top-ups are transfers into a holding balance, not expenses; the
-  // actual spend from that balance shows up as its own truck/overhead/driver entry.
-  const totalExpenses = expenses.filter((e) => e.expenseType !== "driver" && e.expenseType !== "petty").reduce((s, e) => s + e.amount, 0);
-  const truckOpsExpenses = expenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + e.amount, 0);
-  const overheadExpenses = expenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + e.amount, 0);
+  const totalExpenses = expenses.filter((e) => e.expenseType !== "driver").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const truckOpsExpenses = expenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const overheadExpenses = expenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const tripCosts = trips.reduce((s, t) => s + t.total, 0);
-  const grossProfit = trips.reduce((s, t) => s + t.profit, 0);
+  const grossProfit = totalRevenue - tripCosts;
   const netProfit = grossProfit - totalExpenses;
   const kasBalance = kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0);
 
   // Financing aggregates
-  const totalCapitalInjected = capital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0);
-  const totalLoansReceived = capital.filter((c) => c.type === "loan").reduce((s, c) => s + c.amount, 0);
+  const totalCapitalInjected = capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  const totalLoansReceived = capital.filter((c) => c.type === "loan").reduce((s, c) => s + (Number(c.amount) || 0), 0);
   const totalLoanPrincipalRemaining = loans.reduce((s, l) => {
     const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((sum, p) => sum + p.amount, 0);
     return s + Math.max(0, l.principal - paid);
   }, 0);
-  const totalLoanPaymentsMade = loanPayments.reduce((s, p) => s + p.amount, 0);
+  const totalLoanPaymentsMade = loanPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const totalAssetsValue = assets.reduce((s, a) => s + (a.purchasePrice || 0), 0);
 
   const trucks = [...new Set([...trips.map((t) => t.nopol), ...expenses.map((e) => e.truck)])].filter(Boolean);
 
+  if (loadFailed || storageError) return (
+    <main style={{ padding: 32, color: "var(--ink)", background: "var(--page)", minHeight: "100vh" }}>
+      <h2>{loadFailed ? "Ledger could not be loaded" : "Changes have not been saved"}</h2>
+      <p role="alert" style={{ margin: "16px 0" }}>{storageError}</p>
+      <p>Editing is paused to protect your records. {loadFailed ? "Check the connection and migration status, then reload." : "Download your unsaved work before reloading. Compare it with the latest ledger before making changes again."}</p>
+      {!loadFailed && <button onClick={() => {
+        const snapshot = { trips, expenses, kas, capital, loans, assets, loanPayments, importLogs, pettyHolders, pettyTopups, activityLog, cashBackfillDone, loanMonthOverrides };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }));
+        const link = document.createElement("a"); link.href = url; link.download = `kinkin-unsaved-${Date.now()}.json`; link.click(); URL.revokeObjectURL(url);
+      }}>Download unsaved work</button>}
+      <button onClick={() => window.location.reload()}>Reload ledger</button>
+    </main>
+  );
+
   if (appLoading) return (
-    <div style={{ minHeight: "100vh", background: "#0c1420", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 20 }}>
+    <div style={{ minHeight: "100vh", background: "var(--page)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 20 }}>
       <img src="/logo-light.png" alt="Kin Kin Trukindo" style={{ height: 80, width: "auto", objectFit: "contain", opacity: 0.85 }} />
-      <div style={{ width: 40, height: 40, border: "3px solid rgba(255,255,255,0.08)", borderTopColor: "#c8a86b", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
+      <div style={{ width: 40, height: 40, border: "3px solid rgba(var(--ink-rgb),0.08)", borderTopColor: "var(--gold)", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
       <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
     </div>
   );
 
   return (
-    <div style={{ fontFamily: "'Inter', system-ui, sans-serif", background: "#0c1420", minHeight: "100vh", color: "#e2e8f0", width: "100%", overflowX: "hidden" }}>
+    <div style={{ fontFamily: "'Source Sans 3', system-ui, sans-serif", background: "var(--page)", minHeight: "100vh", color: "var(--ink)", width: "100%", overflowX: "hidden" }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800&family=Inter:wght@400;500;600&display=swap');
         * { box-sizing: border-box; margin: 0; padding: 0; }
-        html, body { background: #0c1420; color: #e2e8f0; overflow-x: hidden; width: 100%; }
+        html, body { background: var(--page); color: var(--ink); overflow-x: hidden; width: 100%; }
         #root { width: 100%; }
-        body, input, select, textarea, button, table { font-family: 'Inter', system-ui, sans-serif; }
+        body, input, select, textarea, button, table { font-family: 'Source Sans 3', system-ui, sans-serif; }
         h1, h2, h3, h4 { font-family: 'Montserrat', sans-serif; font-weight: 700; }
         td, th { font-variant-numeric: tabular-nums; }
-        ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: #0c1420; } ::-webkit-scrollbar-thumb { background: #c8a86b; }
-        input, select, textarea { background: #0f1c2a !important; color: #e2e8f0 !important; border-color: rgba(255,255,255,0.12) !important; padding: 8px 12px; border-radius: 4px; font-family: inherit; font-size: 13px; width: 100%; outline: none; }
-        input::placeholder { color: rgba(255,255,255,0.25) !important; }
-        input:focus, select:focus { border-color: #c8a86b !important; }
+        ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: var(--page); } ::-webkit-scrollbar-thumb { background: var(--gold); }
+        input, select, textarea { background: var(--input) !important; color: var(--ink) !important; border-color: rgba(var(--ink-rgb),0.12) !important; padding: 8px 12px; border-radius: 4px; font-family: inherit; font-size: 13px; width: 100%; outline: none; }
+        input::placeholder { color: var(--faint) !important; }
+        input:focus, select:focus { border-color: var(--gold) !important; }
         button { cursor: pointer; font-family: inherit; }
         .tag { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 500; }
       `}</style>
@@ -795,26 +1164,26 @@ function KinKinApp() {
       <input ref={globalFileRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handleGlobalImport} />
 
       {/* Header */}
-      <div style={{ background: "#0d1e30", borderBottom: "2px solid #c8a86b", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
+      <div style={{ background: "var(--nav)", borderBottom: "2px solid var(--gold)", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <img src="/logo-light.png" alt="KinKin Logo" style={{ height: 40, width: 40, objectFit: "contain" }} />
           {isMobile ? (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#e2e8f0", fontWeight: 800, letterSpacing: 0.5 }}>Kin Kin Trukindo</div>
+            <div style={{ fontFamily: "Montserrat, sans-serif", fontSize: 14, color: "var(--ink)", fontWeight: 800, letterSpacing: 0.5 }}>KIN KIN TRUKINDO</div>
           ) : (
-            <div style={{ fontFamily: "'Montserrat', sans-serif", color: "#e2e8f0", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
-              <div style={{ fontSize: 14 }}>Kin Kin Trukindo, Ltd.</div>
-              <div style={{ fontSize: 9, color: "#c8a86b", letterSpacing: 1.5, fontFamily: "'Inter', sans-serif", fontWeight: 500, marginTop: 2 }}>FREIGHT & LOGISTICS</div>
+            <div style={{ fontFamily: "Montserrat, sans-serif", color: "var(--ink)", letterSpacing: 0.5, lineHeight: 1.1, fontWeight: 800, whiteSpace: "nowrap" }}>
+              <div style={{ fontSize: 14 }}>KIN KIN TRUKINDO</div>
+              <div style={{ fontSize: 9, color: "var(--gold)", letterSpacing: 1.5, fontFamily: "'Source Sans 3', sans-serif", fontWeight: 500, marginTop: 2 }}>FREIGHT & LOGISTICS</div>
             </div>
           )}
           {/* Save status indicator */}
           <div style={{
-            fontSize: 9, fontWeight: 700, letterSpacing: "0.8px", textTransform: "uppercase",
+            fontSize: 9, fontWeight: 700, letterSpacing: "0.8px", textTransform: "none",
             padding: "2px 8px", borderRadius: 20, marginLeft: 6,
-            background: saveStatus === "saved" ? "rgba(52,211,153,0.15)" : saveStatus === "saving" ? "rgba(200,168,107,0.15)" : saveStatus === "read-only" ? "rgba(96,165,250,0.15)" : "rgba(248,113,113,0.15)",
-            color: saveStatus === "saved" ? "#34d399" : saveStatus === "saving" ? "#c8a86b" : saveStatus === "read-only" ? "#60a5fa" : "#f87171",
-            border: `1px solid ${saveStatus === "saved" ? "rgba(52,211,153,0.3)" : saveStatus === "saving" ? "rgba(200,168,107,0.3)" : saveStatus === "read-only" ? "rgba(96,165,250,0.3)" : "rgba(248,113,113,0.3)"}`,
+            background: saveStatus === "saved" ? "rgba(52,211,153,0.15)" : saveStatus === "saving" ? "rgba(200,168,107,0.15)" : "rgba(248,113,113,0.15)",
+            color: saveStatus === "saved" ? "var(--positive)" : saveStatus === "saving" ? "var(--gold)" : "var(--negative)",
+            border: `1px solid ${saveStatus === "saved" ? "rgba(52,211,153,0.3)" : saveStatus === "saving" ? "rgba(200,168,107,0.3)" : "rgba(248,113,113,0.3)"}`,
           }}>
-            {saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving..." : saveStatus === "read-only" ? "Staging · Read only" : "Save failed"}
+            {saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving..." : "Save failed"}
           </div>
         </div>
         {!isMobile && (
@@ -823,9 +1192,9 @@ function KinKinApp() {
             {TABS.map((t) => (
               <button key={t.key} onClick={() => setTab(t.key)} style={{
                 background: tab === t.key ? "rgba(200,168,107,0.12)" : "transparent",
-                color: tab === t.key ? "#e2e8f0" : "rgba(255,255,255,0.45)",
+                color: tab === t.key ? "var(--ink)" : "var(--muted)",
                 border: "none",
-                borderBottom: tab === t.key ? "2px solid #c8a86b" : "2px solid transparent",
+                borderBottom: tab === t.key ? "2px solid var(--gold)" : "2px solid transparent",
                 padding: "6px 14px", fontSize: 12, fontWeight: tab === t.key ? 600 : 500,
                 transition: "all .15s", height: 56, borderRadius: 0,
               }}>
@@ -835,31 +1204,13 @@ function KinKinApp() {
           </>
         )}
         <div style={{ flex: 1 }} />
-        <button
-          onClick={() => setConfirmModal({
-            title: "Reset all data?",
-            message: "This will permanently delete all trips, expenses, cash entries, loans, assets, capital, and import history from this device.",
-            warning: "This cannot be undone.",
-            onConfirm: async () => { await supabase.from("kinkin_state").delete().eq("key", STORE_KEY); window.location.reload(); },
-          })}
-          style={{ display: "none" }}
-          title="Clear all data"
-        >
-          Reset
-        </button>
       </div>
-
-      {READ_ONLY && (
-        <div style={{ background: "#1e3a5f", color: "#dbeafe", padding: "9px 24px", textAlign: "center", fontSize: 12, fontWeight: 600, borderBottom: "1px solid rgba(96,165,250,0.45)" }}>
-          STAGING — live production data is displayed read-only. Changes cannot be saved here.
-        </div>
-      )}
 
       {/* Mobile bottom navigation */}
       {isMobile && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#0d1e30", borderTop: "1px solid rgba(200,168,107,0.4)", display: "flex", zIndex: 500, paddingBottom: "env(safe-area-inset-bottom)" }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--nav)", borderTop: "1px solid rgba(200,168,107,0.4)", display: "flex", zIndex: 500, paddingBottom: "env(safe-area-inset-bottom)" }}>
           {TABS.map((t) => (
-            <button key={t.key} onClick={() => setTab(t.key)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "8px 2px 10px", background: "transparent", border: "none", borderTop: tab === t.key ? "2px solid #c8a86b" : "2px solid transparent", color: tab === t.key ? "#c8a86b" : "rgba(255,255,255,0.3)", fontFamily: "inherit" }}>
+            <button key={t.key} onClick={() => setTab(t.key)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "8px 2px 10px", background: "transparent", border: "none", borderTop: tab === t.key ? "2px solid var(--gold)" : "2px solid transparent", color: tab === t.key ? "var(--gold)" : "var(--faint)", fontFamily: "inherit" }}>
               <span style={{ fontSize: 9, marginTop: 3, letterSpacing: 0.3, fontWeight: tab === t.key ? 600 : 400 }}>{t.short}</span>
             </button>
           ))}
@@ -868,268 +1219,161 @@ function KinKinApp() {
 
       {/* Toast */}
       {toast && (
-        <div style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "#162030" : "#162030", border: `1px solid ${toast.type === "success" ? "#34d399" : "#f87171"}`, color: toast.type === "success" ? "#34d399" : "#f87171", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
+        <div style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "var(--panel)" : "var(--panel)", border: `1px solid ${toast.type === "success" ? "var(--positive)" : "var(--negative)"}`, color: toast.type === "success" ? "var(--positive)" : "var(--negative)", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
           {toast.msg}
         </div>
       )}
 
-      {/* Upload Modal — 2-step flow: pick month/year → preview → confirm */}
-      {uploadModal && (
-        <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid #A39159", borderRadius: 10, padding: 24, maxWidth: 700, width: "100%", maxHeight: "90vh", overflowY: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 20 }}>
-              <div>
-                <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>
-                  {uploadModal.previewReady ? "Preview Import" : "Import Monthly Report"}
-                </h3>
-                <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>
-                  File: <span style={{ color: "#c8a86b" }}>{uploadModal.fileName}</span>
+      {/* Spreadsheet import: upload, review actual changes, confirm */}
+      {uploadModal && (() => {
+        const preview = uploadModal.previewReady && importReview;
+        const parsed = uploadModal.parsed;
+        const summary = preview ? summarizeImportReview(importReview, parsed, uploadModal.controls) : null;
+        const plan = preview ? importReview.plan : null;
+        const noOp = summary?.nothingToSave;
+        const actionNames = { add: "New", update: "Updated", skip: "Unchanged", review: "Needs review" };
+        const actionColors = { add: "var(--positive)", update: "#f6d28a", skip: "var(--muted)", review: "var(--negative)" };
+        const signed = (n) => (n > 0 ? "+" : "") + fmt(n);
+        const tripRows = preview ? parsed.trips.map((incoming, i) => ({ ...(plan.tripPlan[i] || { incoming, action: "review" }), i })) : [];
+        const expenseRows = preview ? parsed.expenses.map((incoming, i) => ({ ...(plan.expensePlan[i] || { incoming, action: "review" }), i })) : [];
+        const changeTrips = tripRows.filter((p) => p.action !== "skip");
+        const changeExpenses = expenseRows.filter((p) => p.action !== "skip");
+        const sameTrips = tripRows.filter((p) => p.action === "skip");
+        const sameExpenses = expenseRows.filter((p) => p.action === "skip");
+        const editExpense = (i, patch) => setUploadModal((prev) => ({ ...prev, acknowledged: false, parsed: { ...prev.parsed, expenses: prev.parsed.expenses.map((x, j) => j === i ? { ...x, ...patch } : x) } }));
+        const badge = (action) => <span className="imp-badge" style={{ color: actionColors[action] }}>{actionNames[action]}</span>;
+        const field = (p, key, label, format = (v) => v || "—") => <div><span className="imp-muted">{label}: </span>{p.action === "update" && p.before?.[key] !== p.incoming[key] && <><span className="imp-old">{format(p.before?.[key])}</span>{" → "}</>}{format(p.incoming[key])}</div>;
+        const renderTrips = (rows) => <div className="imp-records">{rows.map((p) => <article key={p.i} className="imp-record">
+          <div className="imp-row"><strong>{p.incoming.destination || "Trip"} · {p.incoming.contNo || p.incoming.invNo || "No reference"}</strong>{badge(p.action)}</div>
+          <div className="imp-fields">{field(p, "date", "Date")}{field(p, "nopol", "Truck")}{field(p, "invNo", "Invoice")}{field(p, "contNo", "Container")}{field(p, "destination", "Destination")}{field(p, "jual", "Invoiced", fmt)}{field(p, "total", "Trip cost", fmt)}{field(p, "profit", "Trip profit", fmt)}</div>
+          {p.action === "update" && <div className="imp-muted">Source corrections replace the matching trip; its record ID stays the same.</div>}
+        </article>)}</div>;
+        const renderExpenses = (rows) => <div className="imp-records">{rows.map((p) => {
+          const e = parsed.expenses[p.i];
+          const paidBy = e.paidBy || (e.usePettyCash === false ? "main_cash" : "petty_cash");
+          return <article key={p.i} className="imp-record">
+            <div className="imp-row"><strong>{p.incoming.description || "Expense"}</strong>{badge(p.action)}</div>
+            <div className="imp-fields">{field(p, "date", "Date")}{field(p, "truck", "Truck")}{field(p, "category", "Category")}{field(p, "amount", "Amount", fmt)}{p.action === "update" && p.before?.paidBy !== p.incoming.paidBy && field(p, "paidBy", "Payment source")}</div>
+            <label className="imp-label">Paid from<select aria-label={`Payment source ${p.i + 1}`} disabled={parsed.structured} value={paidBy} onChange={(ev) => editExpense(p.i, { paidBy: ev.target.value, holderId: "", cashEntryId: "" })}>
+              <option value="petty_cash">Petty cash</option><option value="main_cash">Main cash</option><option value="personal_advance">Personal advance</option>
+            </select></label>
+            {paidBy === "main_cash" && <label className="imp-label">Existing cash payment ID<input aria-label={`Cash entry ID ${p.i + 1}`} placeholder="Matching cash-out entry ID" disabled={parsed.structured} value={e.cashEntryId || ""} onChange={(ev) => editExpense(p.i, { cashEntryId: ev.target.value })} /></label>}
+          </article>;
+        })}</div>;
+        return <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.78)", zIndex: 1000, display: "grid", placeItems: "center", padding: 12 }}>
+          <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
+            <style>{`
+              .import-dialog { width: 100%; max-width: 720px; max-height: 94vh; max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid color-mix(in srgb, var(--gold) 33%, transparent); border-radius: 14px; background: var(--panel); color: var(--ink); text-align: left; font-size: 13px; line-height: 1.5; box-shadow: 0 20px 70px #0008; }
+              .import-dialog h2, .import-dialog h3, .import-dialog h4 { color: var(--ink); margin: 0; line-height: 1.35; }
+              .import-dialog h2 { font-size: 19px; } .import-dialog h3 { font-size: 15px; } .import-dialog h4 { font-size: 13px; }
+              .import-dialog .imp-header { padding: 18px 20px 14px; border-bottom: 1px solid var(--rule); }
+              .import-dialog .imp-body { overflow-y: auto; min-height: 0; padding: 18px 20px; display: grid; gap: 14px; }
+              .import-dialog .imp-footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid var(--rule); background: var(--panel); }
+              .import-dialog .imp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+              .import-dialog .imp-muted { color: var(--muted); font-size: 12px; }
+              .import-dialog .imp-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: var(--muted); font-size: 11px; }
+              .import-dialog .imp-steps strong { color: var(--gold-text); }
+              .import-dialog .imp-card { padding: 14px; border: 1px solid var(--rule); border-radius: 9px; background: #101b2a; display: grid; gap: 10px; min-width: 0; }
+              .import-dialog .imp-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+              .import-dialog .imp-metric { background: var(--page); padding: 10px; border: 1px solid var(--rule); border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
+              .import-dialog .imp-metric strong { display: block; font-size: 23px; line-height: 1.2; margin-top: 4px; font-variant-numeric: tabular-nums; }
+              .import-dialog .imp-records { max-height: 340px; overflow: auto; display: grid; gap: 8px; margin-top: 10px; }
+              .import-dialog .imp-record { padding: 12px; border: 1px solid var(--rule); background: var(--page); border-radius: 7px; display: grid; gap: 8px; overflow-wrap: anywhere; }
+              .import-dialog .imp-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 5px 12px; font-size: 12px; }
+              .import-dialog .imp-old { color: var(--muted); text-decoration: line-through; }
+              .import-dialog .imp-badge { font-size: 11px; font-weight: 700; border: 1px solid currentColor; padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+              .import-dialog summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+              .import-dialog .imp-label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; }
+              .import-dialog .imp-label :is(input,select,textarea) { min-height: 40px; width: 100%; box-sizing: border-box; }
+              .import-dialog .imp-label textarea { min-height: 74px; resize: vertical; }
+              .import-dialog .imp-check { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
+              .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--gold); }
+              .import-dialog .imp-button { border: 1px solid var(--rule); background: transparent; color: var(--ink); padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
+              .import-dialog .imp-primary { background: var(--gold); color: var(--page); border-color: var(--gold); }
+              .import-dialog .imp-button:disabled { opacity: .45; cursor: not-allowed; }
+              .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 2px; }
+              .import-dialog .imp-table { width: 100%; min-width: 430px; border-collapse: collapse; font-size: 12px; }
+              .import-dialog .imp-table th, .import-dialog .imp-table td { text-align: right; padding: 7px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+              .import-dialog .imp-table th:first-child, .import-dialog .imp-table td:first-child { text-align: left; }
+              @media(max-width: 480px) { .import-dialog .imp-header,.import-dialog .imp-body,.import-dialog .imp-footer { padding: 14px; } .import-dialog .imp-metric { padding: 8px; } .import-dialog .imp-metric strong { font-size: 20px; } .import-dialog .imp-footer .imp-primary { flex: 1 1 100%; } }
+            `}</style>
+            <header className="imp-header">
+              <div className="imp-row"><h2 id="import-title">Import Spreadsheet</h2><button type="button" className="imp-button" aria-label="Close import" disabled={importing} onClick={() => setUploadModal(null)}>✕</button></div>
+              <div className="imp-muted" style={{ overflowWrap: "anywhere", marginTop: 5 }}>{uploadModal.fileName}{preview ? ` · ${uploadModal.monthYear}` : ""}</div>
+              <div className="imp-steps"><span>{preview ? "✓ Upload" : <strong>1. Upload</strong>}</span><span>{preview ? <strong>2. Review changes</strong> : "2. Review changes"}</span><span>3. Save</span></div>
+            </header>
+            <div className="imp-body">
+              {uploadModal.error && <div className="imp-card" role="alert" style={{ color: "var(--negative)" }}>{uploadModal.error}</div>}
+              {!preview ? <div className="imp-card">
+                <h3>Which month is this report for?</h3>
+                <label className="imp-label">Accounting month<input type="month" value={uploadModal.monthYear} disabled={importing} onChange={(e) => setUploadModal({ ...uploadModal, monthYear: e.target.value })} /></label>
+                <p className="imp-muted">We'll compare the spreadsheet with existing trips and expenses for the selected period. Nothing is saved until you confirm.</p>
+              </div> : <>
+                <div className="imp-card" style={noOp ? { borderColor: "color-mix(in srgb, var(--positive) 40%, transparent)", background: "var(--green-panel)" } : {}}>
+                  <h3 style={{ color: noOp ? "var(--positive)" : "var(--ink)" }}>{noOp ? "✓ You're already up to date" : summary.reconciliationOnly ? "No transaction changes" : !summary.complete ? "Some records need review" : summary.changes ? "Review the changes" : "No changes detected — review required"}</h3>
+                  <p>{noOp ? `All ${summary.unchanged} records match your database. Nothing needs to be saved.` : summary.reconciliationOnly ? "The transactions match. You can still review and save the workbook's cash reconciliation." : !summary.complete ? "Resolve the issues below before the comparison can be completed." : "Only new and updated transactions will be saved. Existing records not in this file will be retained."}</p>
+                  <div className="imp-metrics">{[["New", summary.added, "var(--positive)"], ["Updated", summary.updated, "#f6d28a"], ["Unchanged", summary.unchanged, "var(--muted)"]].map(([label, count, color]) => <div key={label} className="imp-metric"><span className="imp-muted">{label}</span><strong style={{ color }}>{summary.complete ? count : "—"}</strong></div>)}</div>
+                  <div className="imp-muted">{parsed.trips.length} trips · {parsed.expenses.length} expenses checked</div>
                 </div>
-              </div>
-              <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "6px 12px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                Cancel
-              </button>
+                {summary.complete && <div className="imp-card">
+                  <h3>Impact of this upload</h3>
+                  <div className="imp-row"><span>Invoiced revenue change</span><strong>{signed(summary.revenueDelta)}</strong></div>
+                  <div className="imp-row"><span>Trip cost change</span><strong>{signed(summary.tripCostDelta)}</strong></div>
+                  <div className="imp-row"><span>Expense records change</span><strong>{signed(summary.expenseDelta)}</strong></div>
+                  {!noOp && <p className="imp-muted">Net differences from existing records, not spreadsheet totals. Trip costs may also appear in expense records; do not add these figures together.</p>}
+                  <details><summary className="imp-muted">View original spreadsheet totals</summary><div className="imp-fields" style={{ marginTop: 8 }}><div>Invoiced: {fmt(parsed.trips.reduce((sum,t) => sum + Number(t.jual || 0),0))}</div><div>Expenses: {fmt(parsed.expenses.reduce((sum,e) => sum + Number(e.amount || 0),0))}</div></div></details>
+                </div>}
+                {!noOp && importReview.errors.length > 0 && <section className="imp-card" role="alert" style={{ borderColor: "color-mix(in srgb, var(--negative) 40%, transparent)" }}><h3 style={{ color: "var(--negative)" }}>Resolve before saving ({importReview.errors.length})</h3>{importReview.errors.map((message) => <p key={message} style={{ color: "var(--negative)" }}>• {message}</p>)}</section>}
+                {changeTrips.length > 0 && <details className="imp-card" open><summary>Trips to review ({changeTrips.length})</summary><p className="imp-muted">Correct transaction values in the source spreadsheet, then upload again.</p>{renderTrips(changeTrips)}</details>}
+                {changeExpenses.length > 0 && <details className="imp-card" open><summary>Expenses to review ({changeExpenses.length})</summary><p className="imp-muted">{parsed.structured ? "Payment sources are defined in the workbook." : "Check who paid each expense. Legacy expenses default to petty cash."} No cash transfers are created by importing.</p>{renderExpenses(changeExpenses)}</details>}
+                {(sameTrips.length > 0 || sameExpenses.length > 0) && <details className="imp-card"><summary>Unchanged records ({sameTrips.length + sameExpenses.length})</summary><p className="imp-muted">These records will be skipped unless you change a payment classification.</p>{sameTrips.length > 0 && <details><summary>Trips ({sameTrips.length})</summary>{renderTrips(sameTrips)}</details>}{sameExpenses.length > 0 && <details><summary>Expenses ({sameExpenses.length})</summary>{renderExpenses(sameExpenses)}</details>}</details>}
+                {!noOp && <section className="imp-card" aria-label="Payment and reconciliation">
+                  <h3>{uploadModal.controls ? "Cash reconciliation" : "Payment sources"}</h3>
+                  <p className="imp-muted">{uploadModal.controls ? `Workbook control: ${uploadModal.controls.sourceRef} · through ${uploadModal.controls.through}` : "This upload does not reconcile cash balances. Reconcile them separately with your Kas sheet."}</p>
+                  <label className="imp-label">Petty-cash holder<select aria-label="Reconciliation holder" value={importReview.holderId} onChange={(ev) => setUploadModal({ ...uploadModal, holderId: ev.target.value, acknowledged: false })}><option value="">Select holder</option>{pettyHolders.filter((h) => h.active).map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}</select></label>
+                  {importReview.amounts && <div style={{ overflowX: "auto" }}><table className="imp-table"><thead><tr><th>Control</th><th>Sheet</th><th>After import</th><th>Difference</th></tr></thead><tbody>{[["Opening", "opening", "priorOpening"], ["Transfers", "transfers", "actualTransfers"], ["Spending", "spending", "afterSpending"], ["Closing", "closing", "afterClosing"]].map(([label, source, after]) => <tr key={label}><td>{label}</td><td>{fmt(importReview.amounts[source])}</td><td>{fmt(importReview.amounts[after])}</td><td>{fmt(importReview.amounts[after] - importReview.amounts[source])}</td></tr>)}</tbody></table></div>}
+                  {importReview.warnings.length > 0 && <div style={{ display: "grid", gap: 6 }}><h4 style={{ color: "#f6d28a" }}>Review warnings</h4>{importReview.warnings.map((message) => <p key={message} style={{ color: "#f6d28a" }}>• {message}</p>)}<label className="imp-label">Review / correction reason (at least 10 characters)<textarea aria-label="Review reason" value={uploadModal.reason || ""} onChange={(ev) => setUploadModal({ ...uploadModal, reason: ev.target.value, acknowledged: false })} /></label></div>}
+                  <label className="imp-check"><input type="checkbox" checked={!!uploadModal.acknowledged} onChange={(ev) => setUploadModal({ ...uploadModal, acknowledged: ev.target.checked })} /><span>{uploadModal.controls ? "I checked the source, payment classifications and reconciliation totals." : "I reviewed the changes and payment sources."}</span></label>
+                  <p className="imp-muted">Saved imports can be reviewed in Settings → Import History.</p>
+                </section>}
+              </>}
             </div>
-
-            {!uploadModal.previewReady ? (
-              <>
-                {/* Step 1: Confirm month/year */}
-                <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: 20, marginBottom: 16 }}>
-                  <div style={{ fontSize: 12, color: "#e2e8f0", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Which month is this report for?</div>
-                  <input
-                    type="month"
-                    value={uploadModal.monthYear}
-                    onChange={(e) => setUploadModal({ ...uploadModal, monthYear: e.target.value })}
-                    style={{ fontSize: 15, padding: "10px 14px" }}
-                  />
-                  <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 10, lineHeight: 1.6 }}>
-                    The system will use this period to:<br />
-                    • Fill in dates for entries that don&apos;t have one<br />
-                    • Date the additional expenses (PENGELUARAN TAMBAHAN)<br />
-                    • Label this import in the log
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-                  <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Cancel
-                  </button>
-                  <button onClick={proceedWithUpload} disabled={importing} style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer", opacity: importing ? 0.5 : 1 }}>
-                    {importing ? "Parsing..." : "Parse & Preview"}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                {/* Step 2: Preview parsed data */}
-                <div style={{ background: "rgba(52,211,153,0.08)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
-                  <div style={{ fontSize: 12, color: "#34d399", fontWeight: 600, marginBottom: 8 }}>PARSED SUCCESSFULLY</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14 }}>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>PERIOD</div>
-                      <div style={{ fontSize: 14, color: "#c8a86b", fontWeight: 600 }}>{uploadModal.monthYear}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>FILE</div>
-                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }} title={uploadModal.fileName}>{uploadModal.fileName.length > 24 ? uploadModal.fileName.slice(0, 22) + "…" : uploadModal.fileName}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TRIPS FOUND</div>
-                      <div style={{ fontSize: 14, color: "#34d399", fontWeight: 600 }}>{uploadModal.parsed.trips.length}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL INVOICED</div>
-                      <div style={{ fontSize: 14, color: "#34d399", fontWeight: 600 }}>{fmt(uploadModal.parsed.trips.reduce((s, t) => s + (Number(t.jual) || 0), 0))}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>EXPENSES FOUND</div>
-                      <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 600 }}>{uploadModal.parsed.expenses.length}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL EXPENSES</div>
-                      <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 600 }}>{fmt(uploadModal.parsed.expenses.reduce((s, e) => s + (Number(e.amount) || 0), 0))}</div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Trips preview — editable (functional state updates to avoid stale closure) */}
-                {uploadModal.parsed.trips.length > 0 && (() => {
-                  const newCount = uploadModal.parsed.trips.filter(t => !t._isDuplicate).length;
-                  const skipCount = uploadModal.parsed.trips.length - newCount;
-                  return (
-                  <details open style={{ marginBottom: 14 }}>
-                    <summary style={{ cursor: "pointer", color: "#34d399", fontSize: 12, fontWeight: 600, padding: "8px 0" }}>
-                      Trips ({uploadModal.parsed.trips.length}) —{" "}
-                      <span style={{ color: "#34d399" }}>{newCount} new</span>
-                      {skipCount > 0 && <span style={{ color: "rgba(255,255,255,0.25)" }}>, {skipCount} already imported (will skip)</span>}
-                      <span style={{ color: "#c8a86b", fontWeight: 400 }}> — all fields editable below</span>
-                    </summary>
-                    <div style={{ background: "#0c1420", borderRadius: 4, maxHeight: 300, overflowY: "auto", marginTop: 6 }}>
-                      <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
-                        <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.7)", background: "#1e2d3e", position: "sticky", top: 0 }}>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>DATE</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>INV NO</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>DESTINATION</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>PLATE</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>CONTAINER</th>
-                            <th style={{ textAlign: "right", padding: "6px 8px" }}>INVOICED</th>
-                            <th style={{ textAlign: "right", padding: "6px 8px" }}>PROFIT</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {uploadModal.parsed.trips.map((t, i) => {
-                            const iStyle = { padding: "4px 6px", background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", fontSize: 11, fontFamily: "inherit", width: "100%", borderRadius: 3, outline: "none" };
-                            const updateTrip = (field, val) => {
-                              setUploadModal((prev) => {
-                                const updated = prev.parsed.trips.map((trip, idx) => {
-                                  if (idx !== i) return trip;
-                                  const t2 = { ...trip, [field]: val };
-                                  const jual = field === "jual" ? Number(val) : Number(t2.jual) || 0;
-                                  const total = (Number(t2.sangu) || 0) + (Number(t2.lainAmt) || 0);
-                                  return { ...t2, jual, total, profit: jual - total };
-                                });
-                                return { ...prev, parsed: { ...prev.parsed, trips: updated } };
-                              });
-                            };
-                            const rowStyle = t._isDuplicate ? { borderBottom: "1px solid rgba(255,255,255,0.08)", opacity: 0.4, background: "#1e2d3e" } : { borderBottom: "1px solid rgba(255,255,255,0.08)" };
-                            return (
-                              <tr key={i} style={rowStyle}>
-                                <td style={{ padding: "4px 4px" }}><input type="date" value={t.date || ""} onChange={(e) => updateTrip("date", e.target.value)} style={iStyle} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.invNo || ""} placeholder="Inv #" onChange={(e) => updateTrip("invNo", e.target.value)} style={iStyle} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.destination || ""} onChange={(e) => updateTrip("destination", e.target.value)} style={iStyle} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.nopol || ""} onChange={(e) => updateTrip("nopol", e.target.value)} style={{ ...iStyle, color: "#c8a86b" }} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.contNo || ""} onChange={(e) => updateTrip("contNo", e.target.value)} style={{ ...iStyle, color: "rgba(255,255,255,0.45)" }} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 4px" }}><input type="number" value={t.jual ?? ""} onChange={(e) => updateTrip("jual", e.target.value)} style={{ ...iStyle, textAlign: "right" }} disabled={t._isDuplicate} /></td>
-                                <td style={{ padding: "4px 8px", textAlign: "right", color: (t.profit || 0) >= 0 ? "#34d399" : "#f87171", whiteSpace: "nowrap" }}>
-                                  {t._isDuplicate ? <span style={{ color: "#bbb", fontSize: 10 }}>skip</span> : fmt(t.profit || 0)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </details>
-                  );
-                })()}
-
-                {/* Expenses preview — editable */}
-                {uploadModal.parsed.expenses.length > 0 && (() => {
-                  const newCount = uploadModal.parsed.expenses.filter(e => !e._isDuplicate).length;
-                  const skipCount = uploadModal.parsed.expenses.length - newCount;
-                  return (
-                  <details style={{ marginBottom: 14 }}>
-                    <summary style={{ cursor: "pointer", color: "#f59e0b", fontSize: 12, fontWeight: 600, padding: "8px 0" }}>
-                      Additional Expenses ({uploadModal.parsed.expenses.length}) —{" "}
-                      <span style={{ color: "#34d399" }}>{newCount} new</span>
-                      {skipCount > 0 && <span style={{ color: "rgba(255,255,255,0.25)" }}>, {skipCount} already imported (will skip)</span>}
-                    </summary>
-                    <div style={{ background: "#0c1420", borderRadius: 4, maxHeight: 260, overflowY: "auto", marginTop: 6 }}>
-                      <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
-                        <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.7)", background: "#1e2d3e", position: "sticky", top: 0 }}>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>DESCRIPTION</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>CATEGORY</th>
-                            <th style={{ textAlign: "right", padding: "6px 8px" }}>AMOUNT</th>
-                            <th style={{ textAlign: "center", padding: "6px 8px" }}>PETTY CASH?</th>
-                            <th style={{ padding: "6px 8px" }}></th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {uploadModal.parsed.expenses.map((e, i) => {
-                            const iStyle = { padding: "4px 6px", background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", fontSize: 11, fontFamily: "inherit", width: "100%", borderRadius: 3, outline: "none" };
-                            const updateExp = (field, val) => {
-                              setUploadModal((prev) => {
-                                const updated = prev.parsed.expenses.map((exp, idx) => idx === i ? { ...exp, [field]: val } : exp);
-                                return { ...prev, parsed: { ...prev.parsed, expenses: updated } };
-                              });
-                            };
-                            const removeExp = () => {
-                              setUploadModal((prev) => ({
-                                ...prev,
-                                parsed: { ...prev.parsed, expenses: prev.parsed.expenses.filter((_, idx) => idx !== i) }
-                              }));
-                            };
-                            if (e._isDuplicate) {
-                              return (
-                                <tr key={i} style={{ borderBottom: "1px solid rgba(255,255,255,0.08)", opacity: 0.35, background: "#1e2d3e" }}>
-                                  <td style={{ padding: "4px 8px", color: "rgba(255,255,255,0.25)", fontSize: 11 }}>{e.description}</td>
-                                  <td style={{ padding: "4px 8px", color: "#bbb", fontSize: 11 }}>{e.category}</td>
-                                  <td style={{ padding: "4px 8px", textAlign: "right", color: "#bbb", fontSize: 11 }}>{fmt(e.amount)}</td>
-                                  <td colSpan={2} style={{ padding: "4px 8px", textAlign: "center", color: "#bbb", fontSize: 10 }}>already imported — skip</td>
-                                </tr>
-                              );
-                            }
-                            return (
-                              <tr key={i} style={{ borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-                                <td style={{ padding: "4px 4px" }}><input value={e.description} onChange={(ev) => updateExp("description", ev.target.value)} style={iStyle} /></td>
-                                <td style={{ padding: "4px 4px" }}>
-                                  <select value={e.category} onChange={(ev) => updateExp("category", ev.target.value)} style={{ ...iStyle, cursor: "pointer" }}>
-                                    {["Fuel","Toll","Repair","Spare Parts","Garage","Salary","Office Rent","Utilities","Admin","Insurance","Marketing","Other"].map((c) => <option key={c}>{c}</option>)}
-                                  </select>
-                                </td>
-                                <td style={{ padding: "4px 4px" }}><input type="number" value={e.amount} onChange={(ev) => updateExp("amount", Number(ev.target.value))} style={{ ...iStyle, textAlign: "right", color: "#f87171" }} /></td>
-                                <td style={{ padding: "4px 4px", textAlign: "center" }}>
-                                  <input type="checkbox" checked={e.usePettyCash !== false} onChange={(ev) => updateExp("usePettyCash", ev.target.checked)} style={{ width: "auto", cursor: "pointer", accentColor: "#c8a86b" }} />
-                                </td>
-                                <td style={{ padding: "4px 4px", textAlign: "center" }}><button onClick={removeExp} style={{ background: "transparent", border: "1px solid #c0392b44", color: "#f87171", fontSize: 11, padding: "2px 6px", borderRadius: 3, cursor: "pointer" }}>✕</button></td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </details>
-                  );
-                })()}
-
-                <div style={{ background: "rgba(96,165,250,0.08)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, padding: 12, fontSize: 11, color: "#e2e8f0", marginBottom: 14 }}>
-                  This import will be saved as a log entry. You can delete the whole batch later if uploaded wrongly — from Settings → Import History.
-                </div>
-
-                <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-                  <button onClick={() => setUploadModal({ ...uploadModal, previewReady: false, parsed: null })} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Back
-                  </button>
-                  <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Cancel
-                  </button>
-                  <button onClick={confirmGlobalImport} style={{ background: "#34d399", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-                    Confirm Import ({uploadModal.parsed.trips.length + uploadModal.parsed.expenses.length} entries)
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+            <footer className="imp-footer">
+              {!preview ? <><button className="imp-button" disabled={importing} onClick={cancelGlobalImport}>Cancel</button><button className="imp-button imp-primary" disabled={importing || !uploadModal.monthYear} onClick={proceedWithUpload}>{importing ? "Checking spreadsheet…" : "Review changes"}</button></> : noOp ? <button className="imp-button imp-primary" onClick={() => setUploadModal(null)}>Done</button> : <>
+                <button className="imp-button" onClick={() => setUploadModal({ ...uploadModal, previewReady: false, parsed: null, error: "" })}>Back</button>
+                <button className="imp-button" onClick={cancelGlobalImport}>Cancel</button>
+                <button className="imp-button imp-primary" disabled={!importReview.ready || !summary.complete} onClick={confirmGlobalImport}>{summary.reconciliationOnly ? "Save reconciliation" : summary.complete && summary.changes > 0 ? `Save ${summary.changes} change${summary.changes === 1 ? "" : "s"}` : "Save import"}</button>
+              </>}
+            </footer>
+          </section>
+        </div>;
+      })()}
 
       {/* Confirmation Modal — replaces window.confirm */}
       {confirmModal && (
         <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#f87171", fontWeight: 700, marginBottom: 12 }}>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--negative)", fontWeight: 700, marginBottom: 12 }}>
               {confirmModal.title}
             </h3>
-            <p style={{ fontSize: 13, color: "rgba(255,255,255,0.45)", marginBottom: 14, lineHeight: 1.5 }}>
+            <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 14, lineHeight: 1.5 }}>
               {confirmModal.message}
             </p>
             {confirmModal.details && (
-              <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, padding: 12, marginBottom: 14, fontSize: 12, color: "rgba(255,255,255,0.45)", whiteSpace: "pre-line", fontFamily: "monospace" }}>
+              <div style={{ background: "var(--page)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 4, padding: 12, marginBottom: 14, fontSize: 12, color: "var(--muted)", whiteSpace: "pre-line", fontFamily: "monospace" }}>
                 {confirmModal.details}
               </div>
             )}
             {confirmModal.warning && (
-              <div style={{ color: "#f87171", fontSize: 12, fontWeight: 600, marginBottom: 16 }}>
+              <div style={{ color: "var(--negative)", fontSize: 12, fontWeight: 600, marginBottom: 16 }}>
                 {confirmModal.warning}
               </div>
             )}
             <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-              <button onClick={() => setConfirmModal(null)} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setConfirmModal(null)} style={{ background: "transparent", color: "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 Cancel
               </button>
-              <button onClick={confirmModal.onConfirm} style={{ background: "#f87171", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+              <button onClick={confirmModal.onConfirm} style={{ background: "var(--negative)", color: "var(--on-solid)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                 Yes, Delete
               </button>
             </div>
@@ -1141,57 +1385,58 @@ function KinKinApp() {
 
       {deleteGuard && (
         <div style={{ position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.8)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
-          <div style={{ background:"#162030",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
-            <h3 style={{ fontFamily:"'Montserrat',sans-serif",fontSize:16,color:"#f87171",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
-            <p style={{ fontSize:13,color:"rgba(255,255,255,0.45)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
-            <p style={{ fontSize:12,color:"rgba(255,255,255,0.25)",marginBottom:8 }}>Enter admin code to proceed:</p>
+          <div style={{ background:"var(--panel)",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
+            <h3 style={{ fontFamily:"'Newsreader',Georgia,serif",fontSize:16,color:"var(--negative)",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
+            <p style={{ fontSize:13,color:"var(--muted)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
+            <p style={{ fontSize:12,color:"var(--faint)",marginBottom:8 }}>Type DELETE to proceed:</p>
             <input
-              type="password" value={deleteGuardCode} autoFocus
+              type="text" value={deleteGuardCode} autoFocus
               onChange={(e) => { setDeleteGuardCode(e.target.value); setDeleteGuardErr(false); }}
               onKeyDown={(e) => { if (e.key === "Enter") {
-                if (deleteGuardCode === appPassword) { deleteGuard.onConfirm(); setDeleteGuard(null); }
+                if (deleteGuardCode === "DELETE") { deleteGuard.onConfirm(); setDeleteGuard(null); }
                 else setDeleteGuardErr(true);
               }}}
-              style={{ width:"100%",padding:"8px 10px",border:`1px solid ${deleteGuardErr?"#f87171":"rgba(255,255,255,0.08)"}`,borderRadius:4,fontSize:13,outline:"none",boxSizing:"border-box",marginBottom:deleteGuardErr?4:14 }}
-              placeholder="Admin code"
+              style={{ width:"100%",padding:"8px 10px",border:`1px solid ${deleteGuardErr?"var(--negative)":"rgba(var(--ink-rgb),0.08)"}`,borderRadius:4,fontSize:13,outline:"none",boxSizing:"border-box",marginBottom:deleteGuardErr?4:14 }}
+              placeholder="Type DELETE"
             />
-            {deleteGuardErr && <p style={{ color:"#f87171",fontSize:11,marginBottom:10 }}>Incorrect code. Try again.</p>}
+            {deleteGuardErr && <p style={{ color:"var(--negative)",fontSize:11,marginBottom:10 }}>Type DELETE exactly.</p>}
             <div style={{ display:"flex",gap:10,justifyContent:"flex-end" }}>
-              <button onClick={() => setDeleteGuard(null)} style={{ background:"transparent",color:"rgba(255,255,255,0.45)",border:"1px solid rgba(255,255,255,0.08)",padding:"9px 18px",borderRadius:4,fontSize:12,cursor:"pointer" }}>Cancel</button>
+              <button onClick={() => setDeleteGuard(null)} style={{ background:"transparent",color:"var(--muted)",border:"1px solid rgba(var(--ink-rgb),0.08)",padding:"9px 18px",borderRadius:4,fontSize:12,cursor:"pointer" }}>Cancel</button>
               <button onClick={() => {
-                if (deleteGuardCode === appPassword) { deleteGuard.onConfirm(); setDeleteGuard(null); }
+                if (deleteGuardCode === "DELETE") { deleteGuard.onConfirm(); setDeleteGuard(null); }
                 else setDeleteGuardErr(true);
-              }} style={{ background:"#f87171",color:"#fff",border:"none",padding:"9px 20px",borderRadius:4,fontWeight:700,fontSize:13,cursor:"pointer" }}>Delete</button>
+              }} style={{ background:"var(--negative)",color:"#fff",border:"none",padding:"9px 20px",borderRadius:4,fontWeight:700,fontSize:13,cursor:"pointer" }}>Delete</button>
             </div>
           </div>
         </div>
       )}
 
-      <div style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
-        {tab === "dashboard" && <Dashboard trips={trips} expenses={expenses} kas={kas} trucks={trucks} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} grossProfit={grossProfit} netProfit={netProfit} kasBalance={kasBalance} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalAssetsValue={totalAssetsValue} loans={loans} loanPayments={loanPayments} globalFileRef={globalFileRef} importing={importing} />}
-        {tab === "trips" && <Trips trips={trips} setTrips={protectedSetTrips} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
-        {tab === "expenses" && <Expenses expenses={expenses} setExpenses={protectedSetExpenses} trucks={trucks} pettyHolders={pettyHolders} setPettyTopups={protectedSetPettyTopups} pettyTopups={pettyTopups} setKas={protectedSetKas} kas={kas} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
-        {tab === "kas" && <Kas kas={kas} setKas={protectedSetKas} showToast={showToast} kasBalance={kasBalance} guardedDelete={guardedDelete} logActivity={logActivity} />}
-        {tab === "petty" && <PettyCash pettyHolders={pettyHolders} setPettyHolders={protectedSetPettyHolders} pettyTopups={pettyTopups} setPettyTopups={protectedSetPettyTopups} expenses={expenses} setExpenses={protectedSetExpenses} kas={kas} setKas={protectedSetKas} showToast={showToast} confirmModal={confirmModal} setConfirmModal={setConfirmModal} guardedDelete={guardedDelete} logActivity={logActivity} />}
-        {tab === "fleet" && <Fleet loans={loans} setLoans={protectedSetLoans} assets={assets} setAssets={protectedSetAssets} loanPayments={loanPayments} setLoanPayments={protectedSetLoanPayments} capital={capital} setCapital={protectedSetCapital} totalCapitalInjected={totalCapitalInjected} kas={kas} setKas={protectedSetKas} showToast={showToast} confirmModal={confirmModal} setConfirmModal={setConfirmModal} guardedDelete={guardedDelete} logActivity={logActivity} />}
+      <div className="workspace" style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
+        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign Out</button><CustomerWebsiteLink /></div>
+        {tab === "dashboard" && <Dashboard trips={trips} expenses={expenses} kas={kas} trucks={trucks} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} grossProfit={grossProfit} netProfit={netProfit} kasBalance={kasBalance} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalAssetsValue={totalAssetsValue} loans={loans} loanPayments={loanPayments} assets={assets} loanMonthOverrides={loanMonthOverrides} setLoanMonthOverrides={setLoanMonthOverrides} globalFileRef={globalFileRef} importing={importing} />}
+        {tab === "trips" && <Trips trips={trips} setTrips={setTrips} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
+        {tab === "expenses" && <Expenses expenses={expenses} setExpenses={setExpenses} trucks={trucks} pettyHolders={pettyHolders} setPettyTopups={setPettyTopups} pettyTopups={pettyTopups} setKas={setKas} kas={kas} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
+        {tab === "kas" && <Kas kas={kas} setKas={setKas} showToast={showToast} kasBalance={kasBalance} guardedDelete={guardedDelete} logActivity={logActivity} />}
+        {tab === "petty" && <PettyCash pettyHolders={pettyHolders} setPettyHolders={setPettyHolders} pettyTopups={pettyTopups} setPettyTopups={setPettyTopups} expenses={expenses} setExpenses={setExpenses} kas={kas} setKas={setKas} showToast={showToast} confirmModal={confirmModal} setConfirmModal={setConfirmModal} guardedDelete={guardedDelete} logActivity={logActivity} />}
+        {tab === "fleet" && <Fleet loans={loans} setLoans={setLoans} assets={assets} setAssets={setAssets} loanPayments={loanPayments} setLoanPayments={setLoanPayments} capital={capital} setCapital={setCapital} totalCapitalInjected={totalCapitalInjected} kas={kas} setKas={setKas} showToast={showToast} confirmModal={confirmModal} setConfirmModal={setConfirmModal} guardedDelete={guardedDelete} logActivity={logActivity} />}
         {tab === "reports" && <Reports trips={trips} expenses={expenses} kas={kas} capital={capital} loans={loans} assets={assets} loanPayments={loanPayments} grossProfit={grossProfit} netProfit={netProfit} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalLoanPaymentsMade={totalLoanPaymentsMade} totalAssetsValue={totalAssetsValue} />}
-        {tab === "settings" && <Settings appPassword={appPassword} setAppPassword={protectedSetAppPassword} activityLog={activityLog} kas={kas} expenses={expenses} trips={trips} pettyHolders={pettyHolders} pettyTopups={pettyTopups} loans={loans} loanPayments={loanPayments} kasBalance={kasBalance} showToast={showToast} importLogs={importLogs} undoImport={undoImport} resetAll={resetAll} />}
+        {tab === "settings" && <Settings isOwner={member?.role === "owner"} activityLog={activityLog} kas={kas} expenses={expenses} trips={trips} pettyHolders={pettyHolders} pettyTopups={pettyTopups} loans={loans} loanPayments={loanPayments} kasBalance={kasBalance} showToast={showToast} importLogs={importLogs} undoImport={undoImport} resetAll={resetAll} />}
       </div>
 
       {/* ── GLOBAL FAB ── */}
-      {!READ_ONLY && !uploadModal && (
+      {!uploadModal && (
         <div style={{ position:"fixed", bottom:isMobile?80:24, right:20, zIndex:900, display:"flex", flexDirection:"column-reverse", alignItems:"flex-end", gap:10 }}>
           {fabOpen && !fabMode && (
-            <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:8, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", marginBottom:6 }}>
+            <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:8, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", marginBottom:6 }}>
               {[
-                { key:"cash-in",  label:"Cash In",   color:"#34d399" },
-                { key:"cash-out", label:"Cash Out",  color:"#f87171" },
-                { key:"expense",  label:"Expense",   color:"#c8a86b" },
-                { key:"trip",     label:"New Trip",  color:"#60a5fa" },
+                { key:"cash-in",  label:"Cash In",   color:"var(--positive)" },
+                { key:"cash-out", label:"Cash Out",  color:"var(--negative)" },
+                { key:"expense",  label:"Expense",   color:"var(--gold)" },
+                { key:"trip",     label:"New Trip",  color:"var(--blue)" },
               ].map(a => (
                 <div key={a.key} onClick={() => { setFabMode(a.key); setFabForm({ date: today(), amount: "", description: "", truck: localStorage.getItem("kkLastPlate")||"", type: a.key==="cash-in"?"in":"out" }); }}
-                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"#e2e8f0" }}
-                  onMouseEnter={e => e.currentTarget.style.background="rgba(255,255,255,0.05)"}
+                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"var(--ink)" }}
+                  onMouseEnter={e => e.currentTarget.style.background="rgba(var(--ink-rgb),0.05)"}
                   onMouseLeave={e => e.currentTarget.style.background="transparent"}
                 >
                   <div style={{ width:8, height:8, borderRadius:"50%", background:a.color, flexShrink:0 }}></div>
@@ -1201,26 +1446,26 @@ function KinKinApp() {
             </div>
           )}
           {fabOpen && fabMode && (
-            <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
+            <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
               <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
-                <span style={{ fontFamily:"'Montserrat',sans-serif", fontSize:13, fontWeight:700, color:"#e2e8f0" }}>
+                <span style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:13, fontWeight:700, color:"var(--ink)" }}>
                   {fabMode==="cash-in"?"Cash In":fabMode==="cash-out"?"Cash Out":fabMode==="expense"?"Expense":"New Trip"}
                 </span>
-                <button onClick={() => setFabMode(null)} style={{ background:"transparent", border:"none", color:"rgba(255,255,255,0.4)", cursor:"pointer", fontSize:16 }}>×</button>
+                <button onClick={() => setFabMode(null)} style={{ background:"transparent", border:"none", color:"var(--muted)", cursor:"pointer", fontSize:16 }}>×</button>
               </div>
               <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
                 <input type="date" value={fabForm.date||today()} onChange={e=>setFabForm({...fabForm,date:e.target.value})}
-                  style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                  style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 {(fabMode==="expense"||fabMode==="trip") && (
                   <input placeholder={fabMode==="trip"?"Destination":"Description"} value={fabForm.description||""} onChange={e=>setFabForm({...fabForm,description:e.target.value})}
-                    style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                    style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 )}
                 {(fabMode==="cash-in"||fabMode==="cash-out") && (
                   <input placeholder="Description" value={fabForm.description||""} onChange={e=>setFabForm({...fabForm,description:e.target.value})}
-                    style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                    style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 )}
                 <input type="number" placeholder="Amount (Rp)" value={fabForm.amount||""} onChange={e=>setFabForm({...fabForm,amount:e.target.value})}
-                  style={{ width:"100%", padding:"7px 9px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:5, fontSize:12, color:"#e2e8f0", fontFamily:"inherit" }} />
+                  style={{ width:"100%", padding:"7px 9px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:5, fontSize:12, color:"var(--ink)", fontFamily:"inherit" }} />
                 <button
                   onClick={() => {
                     if (!fabForm.amount) return;
@@ -1244,7 +1489,7 @@ function KinKinApp() {
                     }
                     setFabMode(null); setFabOpen(false); setFabForm({});
                   }}
-                  style={{ background:"#c8a86b", border:"none", color:"#fff", padding:"8px", borderRadius:5, fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}
+                  style={{ background:"var(--gold)", border:"none", color:"var(--on-accent)", padding:"8px", borderRadius:5, fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}
                 >
                   Save
                 </button>
@@ -1252,7 +1497,7 @@ function KinKinApp() {
             </div>
           )}
           <div onClick={() => { setFabOpen(!fabOpen); if(fabOpen){setFabMode(null);} }}
-            style={{ width:48, height:48, background:"#c8a86b", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"#fff", userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
+            style={{ width:48, height:48, background:"var(--gold)", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"#fff", userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
           >+</div>
         </div>
       )}
@@ -1261,23 +1506,200 @@ function KinKinApp() {
 }
 
 // ── DASHBOARD ─────────────────────────────────────────────────────────────────
-function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProfit, kasBalance, tripCosts, totalExpenses, truckOpsExpenses, overheadExpenses, totalCapitalInjected, totalLoanPrincipalRemaining, totalAssetsValue, loans, loanPayments, globalFileRef, importing, kas }) {
+// ── OPERATIONAL PROFIT BY MONTH ────────────────────────────────────────────
+// Editable per-month loan obligations: by default, a loan counts starting
+// from its own startDate, but the user can override which loans apply to
+// any specific month (e.g. a truck bought mid-year shouldn't have its loan
+// counted in earlier months even if startDate was set incorrectly).
+function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverrides, setLoanMonthOverrides }) {
+  const [editingMonth, setEditingMonth] = useState(null);
+  const [showMonthly,setShowMonthly]=useState(false);
+
+  const monthKey = (dateStr) => (dateStr || "").slice(0, 7);
+  const monthLabel = (key) => {
+    const [y, m] = key.split("-").map(Number);
+    if (!y || !m) return key;
+    return new Date(y, m - 1, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  };
+
+  const loanLabel = (loan) => {
+    const asset = (assets || []).find((a) => a.id === loan.truckId);
+    return asset?.nopol || asset?.name || loan.lender || loan.purpose || "Loan";
+  };
+
+  // Default set of loans for a month if the user hasn't manually overridden it.
+  const defaultLoanIdsForMonth = (key) =>
+    loans.filter((l) => scheduledLoanMonth(l, key)).map((l) => l.id);
+
+  const effectiveLoanIdsForMonth = (key) => loanMonthOverrides[key] ?? defaultLoanIdsForMonth(key);
+
+  const loanObligationsForMonth = (key) => {
+    const ids = effectiveLoanIdsForMonth(key);
+    return loans.filter((l) => ids.includes(l.id)).reduce((s, l) => s + (Number(l.monthlyPayment) || 0), 0);
+  };
+
+  const toggleLoanForMonth = (key, loanId) => {
+    const current = effectiveLoanIdsForMonth(key);
+    const next = current.includes(loanId) ? current.filter((id) => id !== loanId) : [...current, loanId];
+    setLoanMonthOverrides({ ...loanMonthOverrides, [key]: next });
+  };
+
+  const months = new Set([
+    ...trips.map((t) => monthKey(t.date)),
+    ...expenses.map((e) => monthKey(e.date)),
+  ]);
+  months.delete("");
+
+  const monthlyRows = Array.from(months)
+    .sort((a, b) => b.localeCompare(a)) // newest first
+    .map((key) => {
+      const tripGrossProfit = trips
+        .filter((t) => monthKey(t.date) === key)
+        .reduce((s, t) => s + t.profit, 0);
+      const truckAdditionalExpenses = expenses
+        .filter((e) => monthKey(e.date) === key && (e.expenseType || "truck") === "truck")
+        .reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      const loanMonthlyTotal = loanObligationsForMonth(key);
+      const profitBeforeLoans = tripGrossProfit - truckAdditionalExpenses;
+      const operationalProfit = profitBeforeLoans - loanMonthlyTotal;
+      // Debt Service Coverage Ratio (DSCR) — standard accounting metric:
+      // profit before debt service ÷ debt obligation for the period.
+      // 1.0x means profit exactly covers the obligation; below 1.0x means
+      // it doesn't; above 1.0x shows the actual cushion (uncapped, unlike
+      // a simple coverage percentage). Negative profit yields a negative
+      // DSCR, which is itself meaningful (operations lost money before
+      // debt was even considered). Null when there's no obligation that
+      // month — nothing to measure coverage against.
+      const dscr = loanMonthlyTotal > 0 ? profitBeforeLoans / loanMonthlyTotal : null;
+      return { key, label: monthLabel(key), tripGrossProfit, truckAdditionalExpenses, loanMonthlyTotal, operationalProfit, dscr };
+    });
+
+  return (
+    <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20, overflowX: "auto", position: "relative" }}>
+      {/* Backdrop to close the edit popover on outside click */}
+      {editingMonth && <div onClick={() => setEditingMonth(null)} style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 199 }} />}
+
+      <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>
+        Operational Performance
+      </h3>
+      <p style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>Scheduled installments, not verified debt balances. Fleet surplus and coverage exclude overhead and are not accounting profit or formal DSCR. Monthly overrides remain available.</p>
+      {monthlyRows.length > 0 && <>
+        <div className="operational-summary"><div><span className="editorial-caption">{monthlyRows[0].label} · Fleet Surplus After Debt Service</span><div className="editorial-number" style={{color:monthlyRows[0].operationalProfit>=0?"var(--positive)":"var(--negative)"}}>{fmt(monthlyRows[0].operationalProfit)}</div></div><div><span className="editorial-caption">Fleet Coverage Proxy</span><div className="editorial-number">{monthlyRows[0].dscr===null?"N/A":monthlyRows[0].dscr.toFixed(2)+"×"}</div></div></div>
+        <div style={{width:"100%",height:245,margin:"16px 0"}}><ResponsiveContainer width="100%" height="100%"><BarChart data={[...monthlyRows].reverse().map(r=>({...r,positive:r.operationalProfit>=0?r.operationalProfit:0,negative:r.operationalProfit<0?r.operationalProfit:0}))} margin={{top:8,right:12,bottom:8,left:0}}><CartesianGrid stroke="var(--rule)" strokeDasharray="3 3"/><XAxis dataKey="key" tick={{fill:"var(--muted)",fontSize:11}}/><YAxis tick={{fill:"var(--muted)",fontSize:11}} tickFormatter={v=>(v/1000000).toFixed(1)+"M"}/><ReferenceLine y={0} stroke="var(--muted)"/><Tooltip content={({active,payload})=>active&&payload?.length?<div className="editorial-tooltip"><strong>{payload[0].payload.label}</strong><div>{fmt(payload[0].payload.operationalProfit)}</div></div>:null}/><Bar dataKey="positive" stackId="surplus" fill="var(--positive)" radius={[3,3,0,0]}/><Bar dataKey="negative" stackId="surplus" fill="var(--negative)" radius={[0,0,3,3]}/></BarChart></ResponsiveContainer></div>
+        <button type="button" className="editorial-button" aria-expanded={showMonthly} onClick={()=>{setShowMonthly(v=>!v);setEditingMonth(null);}}>{showMonthly?"Hide":"View"} Monthly Financial Details ({monthlyRows.length} Months)</button>
+      </>}
+      {monthlyRows.length === 0 ? (
+        <div style={{ fontSize: 12, color: "var(--muted)" }}>No trips or expenses recorded yet.</div>
+      ) : showMonthly ? (
+        <div style={{overflowX:"auto",paddingTop:12,paddingBottom:editingMonth?220:0}}><table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse", minWidth: 760 }}>
+          <thead>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+              <th style={{ textAlign: "left", padding: "6px 10px 6px 0", fontSize: 11, letterSpacing: 0.5 }}>Month</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Trip Gross Profit</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Truck Additional Expenses</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Loan Obligations</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Coverage Proxy</th>
+              <th style={{ textAlign: "right", padding: "6px 0 6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Surplus After Debt Service</th>
+            </tr>
+          </thead>
+          <tbody>
+            {monthlyRows.map((r) => {
+              const activeLoanIds = effectiveLoanIdsForMonth(r.key);
+              return (
+                <tr key={r.key} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                  <td style={{ padding: "10px 10px 10px 0", color: "var(--ink)", fontWeight: 600, whiteSpace: "nowrap" }}>{r.label}</td>
+                  <td style={{ textAlign: "right", padding: "10px", color: "var(--muted)" }}>{fmt(r.tripGrossProfit)}</td>
+                  <td style={{ textAlign: "right", padding: "10px", color: "var(--negative)" }}>−{fmt(r.truckAdditionalExpenses)}</td>
+                  <td style={{ textAlign: "right", padding: "10px", position: "relative" }}>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setEditingMonth(editingMonth === r.key ? null : r.key); }}
+                      style={{
+                        background: "transparent", border: "none", padding: 0, cursor: "pointer",
+                        color: "var(--negative)", fontSize: 13, textDecoration: "underline dotted",
+                      }}
+                      title="Click to choose which loans apply to this month"
+                    >
+                      −{fmt(r.loanMonthlyTotal)}
+                    </button>
+                    {editingMonth === r.key && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          position: "absolute", top: "calc(100% + 6px)", right: 0, zIndex: 200,
+                          background: "var(--nav)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 8,
+                          padding: "12px 14px", minWidth: 240, boxShadow: "0 8px 32px rgba(0,0,0,0.7)", textAlign: "left",
+                        }}
+                      >
+                        <div style={{ fontSize: 10, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, marginBottom: 8 }}>
+                          Loans applying to {r.label}
+                        </div>
+                        {loans.length === 0 ? (
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>No loans set up in Fleet yet.</div>
+                        ) : (
+                          loans.map((l) => (
+                            <label key={l.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 12, color: "var(--muted)", cursor: "pointer" }}>
+                              <input
+                                type="checkbox"
+                                checked={activeLoanIds.includes(l.id)}
+                                onChange={() => toggleLoanForMonth(r.key, l.id)}
+                              />
+                              <span style={{ flex: 1 }}>{loanLabel(l)}</span>
+                              <span style={{ color: "var(--muted)" }}>{fmt(l.monthlyPayment)}</span>
+                            </label>
+                          ))
+                        )}
+                        {loanMonthOverrides[r.key] && (
+                          <button
+                            onClick={() => {
+                              const next = { ...loanMonthOverrides };
+                              delete next[r.key];
+                              setLoanMonthOverrides(next);
+                            }}
+                            style={{ marginTop: 8, fontSize: 10, color: "var(--muted)", background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", borderRadius: 4, padding: "3px 8px", cursor: "pointer" }}
+                          >
+                            Reset to automatic
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                  <td style={{ textAlign: "right", padding: "10px", fontWeight: 600, color: r.dscr === null ? "var(--muted)" : r.dscr >= 1 ? "var(--positive)" : "var(--negative)" }}>
+                    {r.dscr === null ? "N/A" : `${r.dscr.toFixed(2)}x`}
+                  </td>
+                  <td style={{ textAlign: "right", padding: "10px 0 10px 10px", fontWeight: 700, color: r.operationalProfit >= 0 ? "var(--positive)" : "var(--negative)" }}>
+                    {fmt(r.operationalProfit)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table></div>
+      ) : null}
+    </div>
+  );
+}
+
+function CustomerWebsiteLink() {
+  return <a href="/" style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 14px", minHeight: 42, border: "1px solid rgba(200,168,107,0.35)", borderRadius: 8, color: "var(--gold)", background: "rgba(200,168,107,0.06)", fontSize: 12, fontWeight: 600, textDecoration: "none", whiteSpace: "nowrap" }}><span aria-hidden="true">←</span> Customer website</a>;
+}
+
+function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProfit, kasBalance, tripCosts, truckOpsExpenses, overheadExpenses, totalCapitalInjected, totalLoanPrincipalRemaining, totalAssetsValue, loans, loanPayments, assets, loanMonthOverrides, setLoanMonthOverrides, globalFileRef, importing, kas }) {
   const isMobile = useIsMobile();
   const [kpiPopup, setKpiPopup] = useState(null);
   const truckStats = trucks.map((t) => {
     const tTrips = trips.filter((x) => x.nopol === t);
-    const tExp = expenses.filter((x) => x.truck === t);
+    const tExp = expenses.filter((x) => x.truck === t && x.expenseType !== "driver");
     return {
       nopol: t,
       trips: tTrips.length,
       revenue: tTrips.reduce((s, x) => s + x.jual, 0),
-      profit: tTrips.reduce((s, x) => s + x.profit, 0) - tExp.reduce((s, x) => s + x.amount, 0),
+      profit: tTrips.reduce((s, x) => s + x.profit, 0) - tExp.reduce((s, x) => s + (Number(x.amount) || 0), 0),
     };
   });
 
   const expByCategory = {};
   for (const e of expenses) {
-    expByCategory[e.category] = (expByCategory[e.category] || 0) + e.amount;
+    expByCategory[e.category] = (expByCategory[e.category] || 0) + (Number(e.amount) || 0);
   }
 
   return (
@@ -1287,10 +1709,10 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>DASHBOARD OVERVIEW</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Business Overview</h2>
         <button
           onClick={() => globalFileRef.current.click()}
-          style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "10px 22px", borderRadius: 6, fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 8px rgba(200,168,107,0.25)", cursor: "pointer" }}
+          style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 22px", borderRadius: 6, fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 8px rgba(200,168,107,0.25)", cursor: "pointer" }}
           title="Upload your employee's monthly Excel report"
         >
           {importing ? "Importing..." : "Import Excel Sheet"}
@@ -1300,25 +1722,26 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       {/* Welcome empty-state */}
       {trips.length === 0 && expenses.length === 0 && (
         <div style={{ background: "linear-gradient(135deg, #A3915915, #F0F0EE)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 10, padding: 28, marginBottom: 24, textAlign: "center" }}>
-          <div style={{ fontSize: 36, marginBottom: 10, color: "#c8a86b", fontFamily: "'Montserrat', sans-serif", fontWeight: 800 }}>KK</div>
-          <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
-          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 18, maxWidth: 520, margin: "0 auto 18px" }}>
+          <div style={{ fontSize: 36, marginBottom: 10, color: "var(--gold)", fontFamily: "'Newsreader', Georgia, serif", fontWeight: 800 }}>KK</div>
+          <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700, marginBottom: 8 }}>Welcome — Let's get started</div>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 18, maxWidth: 520, margin: "0 auto 18px" }}>
             Upload your employee&apos;s monthly Excel report to instantly populate trips, or add entries manually from the tabs above.
           </div>
           <button
             onClick={() => globalFileRef.current.click()}
-            style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "12px 32px", borderRadius: 6, fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+            style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "12px 32px", borderRadius: 6, fontSize: 14, fontWeight: 700, cursor: "pointer" }}
           >
             {importing ? "Importing..." : "Upload Excel Sheet"}
           </button>
         </div>
       )}
 
+      <p className="editorial-caption">Financial and operational performance · recorded management figures, not statutory profit.</p>
       {/* KPI Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 16, marginBottom: 28 }}>
+      <div className="editorial-kpis dashboard-kpis">
         {[
           {
-            label: "Total Revenue (Invoiced)", value: fmt(totalRevenue), color: "#60a5fa", icon: "▲",
+            label: "Total Revenue (Invoiced)", value: fmt(totalRevenue), color: "var(--blue)", icon: "▲",
             breakdown: trips.length === 0 ? [["No trips yet", ""]] : [
               ...trips.slice().sort((a,b) => b.jual - a.jual).map((t) => [`${t.date} · ${t.destination}`, fmt(t.jual)]),
               ["─────────", ""],
@@ -1326,7 +1749,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             ],
           },
           {
-            label: "Trip Gross Profit", value: fmt(grossProfit), color: "#34d399", icon: "◈",
+            label: "Trip Gross Profit", value: fmt(grossProfit), color: "var(--positive)", icon: "◈",
             breakdown: trips.length === 0 ? [["No trips yet", ""]] : [
               ...trips.slice().sort((a,b) => b.profit - a.profit).map((t) => [`${t.date} · ${t.destination}`, fmt(t.profit)]),
               ["─────────", ""],
@@ -1334,41 +1757,41 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             ],
           },
           {
-            label: "Truck Ops Expenses", value: fmt(truckOpsExpenses), color: "#c8a86b", icon: "▼",
+            label: "Truck Ops Expenses", value: fmt(truckOpsExpenses), color: "var(--gold)", icon: "▼",
             breakdown: (() => {
               const byCat = {};
-              expenses.filter((e) => (e.expenseType || "truck") === "truck").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + e.amount; });
+              expenses.filter((e) => (e.expenseType || "truck") === "truck").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + (Number(e.amount) || 0); });
               const rows = Object.entries(byCat).sort((a,b) => b[1]-a[1]).map(([cat, amt]) => [cat, fmt(amt)]);
               return rows.length === 0 ? [["No expenses yet", ""]] : [...rows, ["─────────", ""], ["TOTAL", fmt(truckOpsExpenses)]];
             })(),
           },
           {
-            label: "Overhead Expenses", value: fmt(overheadExpenses), color: "rgba(255,255,255,0.45)", icon: "▼",
+            label: "Overhead Expenses", value: fmt(overheadExpenses), color: "var(--muted)", icon: "▼",
             breakdown: (() => {
               const byCat = {};
-              expenses.filter((e) => e.expenseType === "overhead").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + e.amount; });
+              expenses.filter((e) => e.expenseType === "overhead").forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + (Number(e.amount) || 0); });
               const rows = Object.entries(byCat).sort((a,b) => b[1]-a[1]).map(([cat, amt]) => [cat, fmt(amt)]);
               return rows.length === 0 ? [["No overhead yet", ""]] : [...rows, ["─────────", ""], ["TOTAL", fmt(overheadExpenses)]];
             })(),
           },
           {
-            label: "Net Profit", value: fmt(netProfit), color: netProfit >= 0 ? "#34d399" : "#f87171", icon: "◉",
+            label: "Recorded Profit", value: fmt(netProfit), color: netProfit >= 0 ? "var(--positive)" : "var(--negative)", icon: "◉",
             breakdown: [
               ["Revenue", fmt(totalRevenue)],
               ["− Trip costs (COGS)", fmt(-tripCosts)],
               ["= Gross Profit", fmt(grossProfit)],
               ["− Truck Ops Expenses", fmt(-truckOpsExpenses)],
-              ["= Operating Profit", fmt(grossProfit - truckOpsExpenses)],
+              ["= Fleet Operating Profit", fmt(grossProfit - truckOpsExpenses)],
               ["− Overhead (SG&A)", fmt(-overheadExpenses)],
               ["─────────", ""],
-              ["NET PROFIT", fmt(netProfit)],
+              ["Recorded Profit", fmt(netProfit)],
             ],
           },
           {
-            label: "Cash Balance", value: fmt(kasBalance), color: "#c8a86b", icon: "◈",
+            label: "Cash Balance", value: fmt(kasBalance), color: "var(--gold)", icon: "◈",
             breakdown: (() => {
-              const totalIn = kas.filter((k) => k.type === "in").reduce((s, k) => s + k.amount, 0);
-              const totalOut = kas.filter((k) => k.type === "out").reduce((s, k) => s + k.amount, 0);
+              const totalIn = kas.filter((k) => k.type === "in").reduce((s, k) => s + (Number(k.amount) || 0), 0);
+              const totalOut = kas.filter((k) => k.type === "out").reduce((s, k) => s + (Number(k.amount) || 0), 0);
               return [
                 ["Total Cash In", fmt(totalIn)],
                 ["Total Cash Out", fmt(-totalOut)],
@@ -1377,36 +1800,39 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
               ];
             })(),
           },
-        ].map((k) => (
+        ].sort((a,b)=>["Total Revenue (Invoiced)","Recorded Profit","Trip Gross Profit","Cash Balance","Truck Ops Expenses","Overhead Expenses"].indexOf(a.label)-["Total Revenue (Invoiced)","Recorded Profit","Trip Gross Profit","Cash Balance","Truck Ops Expenses","Overhead Expenses"].indexOf(b.label)).map((k) => (
           <div
             key={k.label}
+            className="editorial-kpi dashboard-kpi"
+            role="button" tabIndex={0} aria-expanded={kpiPopup===k.label}
+            onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==="Enter"||e.key===" ")){e.preventDefault();setKpiPopup(v=>v===k.label?null:k.label);}}}
             onClick={(e) => { e.stopPropagation(); setKpiPopup(kpiPopup === k.label ? null : k.label); }}
-            style={{ background: "#162030", border: `1px solid ${kpiPopup === k.label ? k.color + "88" : "rgba(255,255,255,0.08)"}`, borderRadius: 8, padding: "18px 20px", cursor: "pointer", transition: "border-color .15s", position: "relative", borderTop: `2px solid ${k.color}` }}
+            style={{ background: "var(--panel)", border: `1px solid ${kpiPopup === k.label ? "color-mix(in srgb, " + k.color + " 53%, transparent)" : "rgba(var(--ink-rgb),0.08)"}`, borderRadius: 8, padding: "18px 20px", cursor: "pointer", transition: "border-color .15s", position: "relative", borderTop: `2px solid ${k.color}` }}
             title="Click to see breakdown"
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
               <div style={{ fontSize: 20 }}>{k.icon}</div>
-              <div style={{ fontSize: 10, color: kpiPopup === k.label ? k.color : "rgba(255,255,255,0.45)" }}>{kpiPopup === k.label ? "▲" : "▼"}</div>
+              <div style={{ fontSize: 10, color: kpiPopup === k.label ? k.color : "var(--muted)" }}>{kpiPopup === k.label ? "▲" : "▼"}</div>
             </div>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4, marginTop: 6, textTransform: "uppercase", letterSpacing: 1 }}>{k.label}</div>
-            <div style={{ fontSize: 18, fontWeight: 500, color: k.color }}>{k.value}</div>
+            <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 4, marginTop: 6, textTransform: "none" }}>{k.label}</div>
+            <div className="editorial-number" style={{color:k.color}}>{k.value}</div>
 
             {/* Breakdown popup */}
             {kpiPopup === k.label && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "#0d1e30", border: `1px solid ${k.color}66`, borderRadius: 8, padding: "14px 16px", minWidth: 280, boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
+                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 0, width: "min(360px, 85vw)", boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                  <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
-                  <button onClick={(e) => { e.stopPropagation(); setKpiPopup(null); }} style={{ background: "transparent", border: "none", color: "rgba(255,255,255,0.45)", fontSize: 14, cursor: "pointer", lineHeight: 1 }}>✕</button>
+                  <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
+                  <button onClick={(e) => { e.stopPropagation(); setKpiPopup(null); }} style={{ background: "transparent", border: "none", color: "var(--muted)", fontSize: 14, cursor: "pointer", lineHeight: 1 }}>✕</button>
                 </div>
                 {k.breakdown.map(([label, val], i) => (
                   <div key={i} style={{
                     display: "flex", justifyContent: "space-between", alignItems: "center",
                     padding: "4px 0",
-                    borderBottom: label === "─────────" ? "1px solid rgba(255,255,255,0.08)" : "none",
-                    color: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? k.color : "rgba(255,255,255,0.45)",
+                    borderBottom: label === "─────────" ? "1px solid rgba(var(--ink-rgb),0.08)" : "none",
+                    color: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? k.color : "var(--muted)",
                     fontWeight: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("=") || label.startsWith("BALANCE")) ? 700 : 400,
                     fontSize: (label.startsWith("TOTAL") || label.startsWith("NET") || label.startsWith("BALANCE")) ? 13 : 12,
                   }}>
@@ -1419,72 +1845,66 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
         ))}
       </div>
 
+      {/* Operational Profit Table — Month, Trip Gross Profit, Truck Additional Expenses, Loan Obligations, Obligation Run Rate, Operational Profit */}
+      <OperationalProfitTable
+        trips={trips}
+        expenses={expenses}
+        loans={loans}
+        assets={assets}
+        loanMonthOverrides={loanMonthOverrides}
+        setLoanMonthOverrides={setLoanMonthOverrides}
+      />
+
       {/* Truck Performance Table */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Truck Performance</h3>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr)", gap: 20 }}>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+          <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Truck Performance</h3>
           <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
             <thead>
-              <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-                <th style={{ textAlign: "left", padding: "6px 0" }}>PLATE</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>TRIPS</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>REVENUE</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>NET PROFIT</th>
+              <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+                <th style={{ textAlign: "left", padding: "6px 0" }}>Plate</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Trips</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Revenue</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Recorded Truck Profit</th>
               </tr>
             </thead>
             <tbody>
               {truckStats.map((t) => (
-                <tr key={t.nopol} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                  <td style={{ padding: "8px 0" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                <tr key={t.nopol} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                  <td style={{ padding: "8px 0" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
                   <td style={{ textAlign: "right", padding: "8px 0" }}>{t.trips}</td>
                   <td style={{ textAlign: "right", padding: "8px 0" }}>{fmt(t.revenue)}</td>
-                  <td style={{ textAlign: "right", padding: "8px 0", color: t.profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(t.profit)}</td>
+                  <td style={{ textAlign: "right", padding: "8px 0", color: t.profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(t.profit)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
 
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Expense Breakdown</h3>
-          {Object.entries(expByCategory).map(([cat, amt]) => {
-            const pct = totalExpenses > 0 ? (amt / totalExpenses) * 100 : 0;
-            return (
-              <div key={cat} style={{ marginBottom: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 4 }}>
-                  <span style={{ color: CAT_COLOR[cat] || "rgba(255,255,255,0.45)" }}>{cat}</span>
-                  <span>{fmt(amt)}</span>
-                </div>
-                <div style={{ background: "rgba(255,255,255,0.08)", borderRadius: 2, height: 4 }}>
-                  <div style={{ width: `${pct}%`, background: CAT_COLOR[cat] || "rgba(255,255,255,0.45)", height: 4, borderRadius: 2, transition: "width .5s" }} />
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <ExpenseBreakdownChart byCategory={expByCategory} title="Expense Breakdown" />
       </div>
 
       {/* Financing Summary */}
       {(totalCapitalInjected > 0 || totalAssetsValue > 0) && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Capital & Fleet Position</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
+          <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Capital & Fleet Position</h3><p style={{fontSize:12,marginBottom:12}}>Loan balances are estimates based on recorded installments; principal and interest are not reconciled.</p>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14 }}>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OWNER CAPITAL</div><div style={{ fontSize: 15, color: "#34d399" }}>{fmt(totalCapitalInjected)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Owner Capital</div><div style={{ fontSize: 15, color: "var(--positive)" }}>{fmt(totalCapitalInjected)}</div></div>
             
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>LOAN PRINCIPAL REMAINING</div><div style={{ fontSize: 15, color: "#f87171" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL ASSETS</div><div style={{ fontSize: 15, color: "#c8a86b" }}>{fmt(totalAssetsValue)}</div></div>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>ACTIVE LOANS</div><div style={{ fontSize: 15, color: "#a78bfa" }}>{loans.filter((l) => { const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((s, p) => s + p.amount, 0); return paid < l.principal; }).length} / {loans.length}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Estimated Loan Balance</div><div style={{ fontSize: 15, color: "var(--negative)" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Fleet Purchase Cost</div><div style={{ fontSize: 15, color: "var(--gold)" }}>{fmt(totalAssetsValue)}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Active Loans</div><div style={{ fontSize: 15, color: "var(--purple)" }}>{loans.filter((l) => { const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((s, p) => s + (Number(p.amount) || 0), 0); return paid < l.principal; }).length} / {loans.length}</div></div>
           </div>
         </div>
       )}
 
       {/* Recent Trips */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
-        <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Recent Trips</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
+        <h3 style={{ fontSize: 13, color: "var(--gold)", marginBottom: 14, letterSpacing: 1, textTransform: "none" }}>Recent Trips</h3>
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 560 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "DESTINATION", "PLATE", "CONTAINER", "TOTAL COST", "INVOICE", "PROFIT"].map((h) => (
                 <th key={h} style={{ textAlign: h === "DATE" || h === "DESTINATION" || h === "PLATE" || h === "CONTAINER" ? "left" : "right", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
@@ -1492,14 +1912,14 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
           </thead>
           <tbody>
             {[...trips].sort((a, b) => a.date.localeCompare(b.date)).slice(-6).reverse().map((t) => (
-              <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+              <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                 <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{t.date}</td>
-                <td style={{ padding: "8px 8px", color: "#e2e8f0", whiteSpace: "nowrap" }}>{t.destination}</td>
-                <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
-                <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)", whiteSpace: "nowrap" }}>{t.contNo}</td>
+                <td style={{ padding: "8px 8px", color: "var(--ink)", whiteSpace: "nowrap" }}>{t.destination}</td>
+                <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                <td style={{ padding: "8px 8px", color: "var(--muted)", whiteSpace: "nowrap" }}>{t.contNo}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", whiteSpace: "nowrap" }}>{fmt(t.total)}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", whiteSpace: "nowrap" }}>{fmt(t.jual)}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#34d399", whiteSpace: "nowrap" }}>{fmt(t.profit)}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--positive)", whiteSpace: "nowrap" }}>{fmt(t.profit)}</td>
               </tr>
             ))}
           </tbody>
@@ -1512,11 +1932,97 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
 }
 
 // ── TRIPS ─────────────────────────────────────────────────────────────────────
+function tripWorkspaceRows(trips, search, truck, sortKey, descending) {
+  const query = search.trim().toLowerCase();
+  const numeric = ["sangu","lainAmt","total","jual","profit"].includes(sortKey);
+  return trips.filter(t => (!truck || t.nopol === truck) && [t.date,t.invNo,t.destination,t.nopol,t.contNo,t.lainLabel].join(" ").toLowerCase().includes(query)).sort((a,b) => {
+    const cmp = numeric ? Number(a[sortKey] || 0)-Number(b[sortKey] || 0) : String(a[sortKey] || "").localeCompare(String(b[sortKey] || ""));
+    return (descending ? -cmp : cmp) || String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+function tripWorkspacePage(rows, page, pageSize) {
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.max(1, Math.min(page,pages));
+  return { pages, current, rows: rows.slice((current-1)*pageSize,current*pageSize) };
+}
+function revenueComposition(revenue, tripCosts, truckOps, overhead, recordedProfit) {
+  const rows = [["Direct Trip Costs",tripCosts,"var(--blue)"],["Truck Operating Expenses",truckOps,"var(--gold)"],["Overhead Expenses",overhead,"var(--muted)"],["Recorded Profit",recordedProfit,"var(--positive)"]];
+  const valid = revenue > 0 && rows.every(([,n]) => Number.isFinite(n) && n >= 0) && Math.abs(rows.reduce((n,r)=>n+r[1],0)-revenue) < 0.01;
+  return {valid,rows:rows.map(([label,amount,color])=>({label,amount,color,pct:revenue>0?amount/revenue*100:null}))};
+}
+function EditorialKpis({items}) {
+  return <div className="editorial-kpis">{items.map(([label,value,color])=><div className="editorial-kpi" key={label}><div className="editorial-caption">{label}</div><div className="editorial-number" style={{color:color || "var(--ink)"}}>{value}</div></div>)}</div>;
+}
+function RevenueComposition({revenue,tripCosts,truckOps,overhead,recordedProfit}) {
+  const {valid,rows}=revenueComposition(revenue,tripCosts,truckOps,overhead,recordedProfit);
+  return <section className="editorial-section"><h3>Where Revenue Goes</h3><p className="editorial-caption">Selected period · recorded management figures</p>
+    {valid ? <div className="revenue-composition" role="img" aria-label="Share of invoiced revenue">{rows.filter(r=>r.pct>0).map(r=><div key={r.label} style={{width:r.pct+"%",background:r.color}} title={r.label+": "+r.pct.toFixed(1)+"%"} />)}</div> : <p className="editorial-caption">A proportional chart is unavailable for losses, negative costs or zero revenue. The amounts remain visible below.</p>}
+    <div className="revenue-legend">{rows.map(r=><div className="editorial-line" key={r.label}><span><i style={{background:r.color}} />{r.label}</span><strong>{fmt(r.amount)}</strong><span className="editorial-caption">{r.pct===null?"—":r.pct.toFixed(1)+"%"}</span></div>)}</div>
+  </section>;
+}
+
 function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   const [form, setForm] = useState({ date: today(), invNo: "", destination: "", nopol: localStorage.getItem("kkLastPlate")||"", contNo: "", sangu: "", lainLabel: "", lainAmt: "", jual: "" });
   const [editingId, setEditingId] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [showAddForm, setShowAddForm] = useState(false);
+
+  // Period filter
+  const [filterPeriod, setFilterPeriod] = useState("all"); // "all"|"this-month"|"last-month"|"this-quarter"|"custom"
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+
+  const getPeriodBounds = (period) => {
+    const t = today();
+    const [y, m] = t.split('-').map(Number);
+    if (period === 'this-month') return { from: `${y}-${String(m).padStart(2,'0')}-01`, to: t };
+    if (period === 'last-month') {
+      const lm = m === 1 ? 12 : m - 1;
+      const ly = m === 1 ? y - 1 : y;
+      const lastDay = new Date(y, m - 1, 0).getDate();
+      return { from: `${ly}-${String(lm).padStart(2,'0')}-01`, to: `${ly}-${String(lm).padStart(2,'0')}-${lastDay}` };
+    }
+    if (period === 'this-quarter') {
+      const qStart = Math.floor((m - 1) / 3) * 3 + 1;
+      return { from: `${y}-${String(qStart).padStart(2,'0')}-01`, to: t };
+    }
+    return { from: '', to: '' };
+  };
+
+  const selectPeriod = (period) => {
+    if (editingId) return;
+    setPage(1);
+    setFilterPeriod(period);
+    if (period !== 'custom') {
+      const bounds = getPeriodBounds(period);
+      setDateFrom(bounds.from);
+      setDateTo(bounds.to);
+    }
+  };
+
+  const effectiveFrom = filterPeriod === 'all' ? '' : filterPeriod === 'custom' ? dateFrom : getPeriodBounds(filterPeriod).from;
+  const effectiveTo   = filterPeriod === 'all' ? '' : filterPeriod === 'custom' ? dateTo   : getPeriodBounds(filterPeriod).to;
+
+  const inDateRange = (dateStr) => {
+    if (!dateStr) return !effectiveFrom && !effectiveTo;
+    if (effectiveFrom && dateStr < effectiveFrom) return false;
+    if (effectiveTo   && dateStr > effectiveTo)   return false;
+    return true;
+  };
+
+  const periodLabel = filterPeriod === 'all' ? 'All time' : filterPeriod === 'custom' ? `${effectiveFrom || 'earliest'} → ${effectiveTo || 'today'}` : filterPeriod.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+
+  const dateFiltered = trips.filter((t) => inDateRange(t.date));
+  const [search,setSearch]=useState("");
+  const [truckFilter,setTruckFilter]=useState("");
+  const [sortKey,setSortKey]=useState("date");
+  const [descending,setDescending]=useState(true);
+  const [page,setPage]=useState(1);
+  const [pageSize,setPageSize]=useState(25);
+  const filteredTrips=tripWorkspaceRows(dateFiltered,search,truckFilter,sortKey,descending);
+  const {pages:pageCount,current:currentPage,rows:visibleTrips}=tripWorkspacePage(filteredTrips,page,pageSize);
+  const changeSort=key=>{setSortKey(key);setDescending(key==="date");setPage(1);};
+  const resetPage=()=>setPage(1);
 
   const total = (Number(form.sangu) || 0) + (Number(form.lainAmt) || 0);
   const profit = (Number(form.jual) || 0) - total;
@@ -1583,107 +2089,150 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>TRIPS</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Trips</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Trip"}
         </button>
       </div>
 
-      {/* Add Trip Form — only when open */}
+      <p className="editorial-caption">Container deliveries, invoiced revenue and trip profitability.</p>
+      <EditorialKpis items={[["Total Trips",dateFiltered.length],["Invoiced Revenue",fmt(dateFiltered.reduce((n,t)=>n+Number(t.jual||0),0)),"var(--blue)"],["Trip Gross Profit",fmt(dateFiltered.reduce((n,t)=>n+Number(t.profit||0),0)),"var(--positive)"]]} />
+      {/* Period Filter */}
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+          <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Period Filter</div>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>{periodLabel} · {dateFiltered.length} entries</div>
+        </div>
+        <div style={{ display: "flex", gap: 6, marginTop: 12, flexWrap: "wrap", alignItems: "center" }}>
+          {[
+            { key: "all",          label: "All Time" },
+            { key: "this-month",   label: "This Month" },
+            { key: "last-month",   label: "Last Month" },
+            { key: "this-quarter", label: "This Quarter" },
+            { key: "custom",       label: "Custom" },
+          ].map((p) => (
+            <button key={p.key} disabled={!!editingId} onClick={() => selectPeriod(p.key)} style={{
+              background: filterPeriod === p.key ? "var(--gold)" : "var(--raised)",
+              color: filterPeriod === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${filterPeriod === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
+              padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
+            }}>
+              {p.label}
+            </button>
+          ))}
+          {filterPeriod === 'custom' && (
+            <>
+              <input type="date" value={dateFrom} disabled={!!editingId} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); resetPage(); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
+              <span style={{ color: "var(--muted)" }}>→</span>
+              <input type="date" value={dateTo} disabled={!!editingId} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); resetPage(); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
+            </>
+          )}
+        </div>
+      </div>
+
       {showAddForm && (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add New Trip</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add New Trip</h3>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>INVOICE NO</label><input placeholder="001/KK/V/2026" value={form.invNo} onChange={(e) => setForm({ ...form, invNo: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESTINATION *</label><input placeholder="e.g. Customer warehouse name" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>PLATE NUMBER</label><input placeholder="B9674UEJ" value={form.nopol} onChange={(e) => setForm({ ...form, nopol: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>CONTAINER NO</label><input placeholder="TEGU2917447" value={form.contNo} onChange={(e) => setForm({ ...form, contNo: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DRIVER ALLOWANCE (Rp)</label><input type="number" placeholder="350000" value={form.sangu} onChange={(e) => setForm({ ...form, sangu: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>MISC CHARGE LABEL</label><input placeholder="Port fee, toll gate, etc." value={form.lainLabel} onChange={(e) => setForm({ ...form, lainLabel: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>MISC AMOUNT</label><input type="number" placeholder="5000" value={form.lainAmt} onChange={(e) => setForm({ ...form, lainAmt: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>INVOICE AMOUNT *</label><input type="number" placeholder="1050000" value={form.jual} onChange={(e) => setForm({ ...form, jual: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Invoice No</label><input placeholder="001/KK/V/2026" value={form.invNo} onChange={(e) => setForm({ ...form, invNo: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESTINATION *</label><input placeholder="e.g. Customer warehouse name" value={form.destination} onChange={(e) => setForm({ ...form, destination: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Plate Number</label><input placeholder="B9674UEJ" value={form.nopol} onChange={(e) => setForm({ ...form, nopol: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Container No</label><input placeholder="TEGU2917447" value={form.contNo} onChange={(e) => setForm({ ...form, contNo: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DRIVER ALLOWANCE (Rp)</label><input type="number" placeholder="350000" value={form.sangu} onChange={(e) => setForm({ ...form, sangu: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Misc Charge Label</label><input placeholder="Port fee, toll gate, etc." value={form.lainLabel} onChange={(e) => setForm({ ...form, lainLabel: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Misc Amount</label><input type="number" placeholder="5000" value={form.lainAmt} onChange={(e) => setForm({ ...form, lainAmt: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>INVOICE AMOUNT *</label><input type="number" placeholder="1050000" value={form.jual} onChange={(e) => setForm({ ...form, jual: e.target.value })} /></div>
         </div>
-        <div style={{ display: "flex", gap: 20, marginTop: 14, fontSize: 12, color: "rgba(255,255,255,0.45)" }}>
-          <span>Total Cost: <strong style={{ color: "#e2e8f0" }}>{fmt(total)}</strong></span>
-          <span>Profit: <strong style={{ color: profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(profit)}</strong></span>
+        <div style={{ display: "flex", gap: 20, marginTop: 14, fontSize: 12, color: "var(--muted)" }}>
+          <span>Total Cost: <strong style={{ color: "var(--ink)" }}>{fmt(total)}</strong></span>
+          <span>Profit: <strong style={{ color: profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(profit)}</strong></span>
         </div>
-        <button onClick={addTrip} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
+        <button onClick={addTrip} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
           + Add Trip
         </button>
       </div>
       )}
 
+      <div className="editorial-toolbar">
+        <input aria-label="Search Trips" placeholder="Search container, invoice, destination…" disabled={!!editingId} value={search} onChange={e=>{setSearch(e.target.value);resetPage();}} style={{flex:"1 1 240px"}} />
+        <select aria-label="Filter by Truck" disabled={!!editingId} value={truckFilter} onChange={e=>{setTruckFilter(e.target.value);resetPage();}}><option value="">All Trucks</option>{[...new Set(trips.map(t=>t.nopol).filter(Boolean))].sort().map(p=><option key={p} value={p}>{p}</option>)}</select>
+        <select aria-label="Sort Trips" disabled={!!editingId} value={sortKey} onChange={e=>changeSort(e.target.value)}>{[["date","Date"],["invNo","Invoice"],["destination","Destination"],["nopol","Truck"],["contNo","Container"],["sangu","Driver Allowance"],["lainAmt","Miscellaneous"],["total","Cost"],["jual","Invoiced"],["profit","Profit"]].map(([key,label])=><option key={key} value={key}>{label}</option>)}</select>
+        <button className="editorial-button" disabled={!!editingId} onClick={()=>{setDescending(v=>!v);resetPage();}}>{descending?"Descending ↓":"Ascending ↑"}</button>
+      </div>
       {/* Trips Table */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center" }}>
           <div>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", textTransform: "uppercase", letterSpacing: 1 }}>All Trips ({trips.length})</h3>
-            <div style={{ fontSize: 10, color: "rgba(255,255,255,0.25)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>Trip Records ({filteredTrips.length})</h3>
+            <div style={{ fontSize: 10, color: "var(--faint)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
           </div>
-          <span style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>Total Profit: <span style={{ color: "#34d399" }}>{fmt(trips.reduce((s, t) => s + t.profit, 0))}</span></span>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Total Profit: <span style={{ color: "var(--positive)" }}>{fmt(filteredTrips.reduce((s, t) => s + t.profit, 0))}</span></span>
         </div>
-        <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 800 }}>
+        <div className={"trip-table-wrap"+(editingId?" editing":"")}><table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 800 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "INV NO", "DESTINATION", "PLATE", "CONTAINER", "DRIVER ALLOW.", "MISC", "TOTAL", "INVOICED", "PROFIT", ""].map((h) => (
                 <th key={h} style={{ textAlign: ["DRIVER ALLOW.", "MISC", "TOTAL", "INVOICED", "PROFIT"].includes(h) ? "right" : "left", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {[...trips].sort((a, b) => a.date.localeCompare(b.date)).map((t) => {
+            {visibleTrips.map((t) => {
               const isEditing = editingId === t.id;
               if (isEditing) {
                 const editTotal = (Number(editForm.sangu) || 0) + (Number(editForm.lainAmt) || 0);
                 const editProfit = (Number(editForm.jual) || 0) - editTotal;
-                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "#e2e8f0" };
+                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "var(--ink)" };
                 return (
-                  <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                  <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                     <td style={{ padding: "6px 6px" }}><input type="date" value={editForm.date} onChange={(e) => setEditForm({ ...editForm, date: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Inv #" value={editForm.invNo} onChange={(e) => setEditForm({ ...editForm, invNo: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Destination" value={editForm.destination} onChange={(e) => setEditForm({ ...editForm, destination: e.target.value })} style={inputStyle} /></td>
-                    <td style={{ padding: "6px 6px" }}><input placeholder="Plate" value={editForm.nopol} onChange={(e) => setEditForm({ ...editForm, nopol: e.target.value })} style={{ ...inputStyle, color: "#c8a86b" }} /></td>
+                    <td style={{ padding: "6px 6px" }}><input placeholder="Plate" value={editForm.nopol} onChange={(e) => setEditForm({ ...editForm, nopol: e.target.value })} style={{ ...inputStyle, color: "var(--gold)" }} /></td>
                     <td style={{ padding: "6px 6px" }}><input placeholder="Container" value={editForm.contNo} onChange={(e) => setEditForm({ ...editForm, contNo: e.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.sangu} onChange={(e) => setEditForm({ ...editForm, sangu: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 6px" }}>
                       <input placeholder="Label" value={editForm.lainLabel} onChange={(e) => setEditForm({ ...editForm, lainLabel: e.target.value })} style={{ ...inputStyle, marginBottom: 2 }} />
                       <input type="number" placeholder="Amount" value={editForm.lainAmt} onChange={(e) => setEditForm({ ...editForm, lainAmt: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} />
                     </td>
-                    <td style={{ padding: "6px 6px", textAlign: "right", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{fmt(editTotal)}</td>
+                    <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--muted)", fontSize: 11 }}>{fmt(editTotal)}</td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.jual} onChange={(e) => setEditForm({ ...editForm, jual: e.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
-                    <td style={{ padding: "6px 6px", textAlign: "right", color: editProfit >= 0 ? "#34d399" : "#f87171", fontSize: 11 }}>{fmt(editProfit)}</td>
+                    <td style={{ padding: "6px 6px", textAlign: "right", color: editProfit >= 0 ? "var(--positive)" : "var(--negative)", fontSize: 11 }}>{fmt(editProfit)}</td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(t.id)} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
-                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
+                      <button onClick={() => saveEdit(t.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
                 );
               }
               return (
-                <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{t.date}</td>
-                  <td style={{ padding: "8px 8px", color: t.invNo ? "rgba(255,255,255,0.45)" : "rgba(255,255,255,0.25)", fontSize: 11, fontStyle: t.invNo ? "normal" : "italic" }}>{t.invNo || "—"}</td>
+                  <td style={{ padding: "8px 8px", color: t.invNo ? "var(--muted)" : "var(--faint)", fontSize: 11, fontStyle: t.invNo ? "normal" : "italic" }}>{t.invNo || "—"}</td>
                   <td style={{ padding: "8px 8px" }}>{t.destination}</td>
-                  <td style={{ padding: "8px 8px" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
-                  <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{t.contNo}</td>
+                  <td style={{ padding: "8px 8px" }}><span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{t.nopol}</span></td>
+                  <td style={{ padding: "8px 8px", color: "var(--muted)", fontSize: 11 }}>{t.contNo}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.sangu)}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>
-                    {t.lainLabel && <span style={{ color: "rgba(255,255,255,0.45)", marginRight: 4, fontSize: 10 }}>{t.lainLabel}:</span>}
+                    {t.lainLabel && <details className="trip-misc"><summary>Details</summary>{t.lainLabel}</details>}
                     {fmt(t.lainAmt)}
                   </td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.total)}</td>
                   <td style={{ padding: "8px 8px", textAlign: "right" }}>{fmt(t.jual)}</td>
-                  <td style={{ padding: "8px 8px", textAlign: "right", color: t.profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(t.profit)}</td>
+                  <td style={{ padding: "8px 8px", textAlign: "right", color: t.profit >= 0 ? "var(--positive)" : "var(--negative)" }}>{fmt(t.profit)}</td>
                   <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
-                    <button onClick={() => startEdit(t)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
-                    <button onClick={() => deleteTrip(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
+                    <button onClick={() => startEdit(t)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
+                    <button onClick={() => deleteTrip(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
                   </td>
                 </tr>
               );
             })}
           </tbody>
-        </table>
+        </table></div>
+        {!editingId && <div className="trip-mobile">{visibleTrips.map(t=><article key={t.id} className="editorial-kpi"><strong>{t.destination}</strong><div className="editorial-caption">{t.date} · {t.invNo || "No Invoice"} · {t.nopol}</div><div>{t.contNo || "No Container"}</div><div className="trip-card-fields">{[["Driver Allowance",t.sangu],["Miscellaneous",t.lainAmt],["Total Cost",t.total],["Invoiced",t.jual],["Profit",t.profit]].map(([label,amount])=><div key={label}><div className="editorial-caption">{label}</div><strong style={{color:label==="Profit"?(amount>=0?"var(--positive)":"var(--negative)"):"var(--ink)"}}>{fmt(amount)}</strong></div>)}</div>{t.lainLabel && <details><summary>Miscellaneous Details</summary>{t.lainLabel}</details>}<div className="editorial-toolbar"><button className="editorial-button" onClick={()=>startEdit(t)}>Edit</button><button className="editorial-button" onClick={()=>deleteTrip(t.id)}>Delete</button></div></article>)}</div>}
+        {!visibleTrips.length && <p className="editorial-caption" style={{padding:20}}>No matching trips.</p>}
+        <div className="editorial-toolbar" style={{justifyContent:"space-between"}}><span className="editorial-caption">{filteredTrips.length ? (currentPage-1)*pageSize+1 : 0}–{Math.min(currentPage*pageSize,filteredTrips.length)} of {filteredTrips.length}</span><div className="editorial-toolbar"><select aria-label="Trips per Page" disabled={!!editingId} value={pageSize} onChange={e=>{setPageSize(Number(e.target.value));resetPage();}}>{[25,50,100].map(n=><option key={n} value={n}>{n} / Page</option>)}</select><button className="editorial-button" disabled={currentPage<=1 || !!editingId} onClick={()=>setPage(currentPage-1)}>Previous</button><span>{currentPage} / {pageCount}</span><button className="editorial-button" disabled={currentPage>=pageCount || !!editingId} onClick={()=>setPage(currentPage+1)}>Next</button></div></div>
       </div>
     </div>
   );
@@ -1744,7 +2293,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   const effectiveTo   = filterPeriod === 'all' ? '' : filterPeriod === 'custom' ? dateTo   : getPeriodBounds(filterPeriod).to;
 
   const inDateRange = (dateStr) => {
-    if (!dateStr) return true;
+    if (!dateStr) return !effectiveFrom && !effectiveTo;
     if (effectiveFrom && dateStr < effectiveFrom) return false;
     if (effectiveTo   && dateStr > effectiveTo)   return false;
     return true;
@@ -1782,9 +2331,10 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
     // AND a cash ledger entry
     if (form.expenseType === "petty") {
       const holder = pettyHolders.find((h) => h.id === form.holderId);
-      const topup = { id: genId(), holderId: form.holderId, date: form.date, amount: Number(form.amount), note: form.description };
+      const kasId = genId();
+      const topup = { id: genId(), kasId, holderId: form.holderId, date: form.date, amount: Number(form.amount), note: form.description };
       setPettyTopups([...pettyTopups, topup]);
-      setKas([...kas, { id: genId(), date: form.date, description: `Petty cash — ${holder?.name || "holder"}${form.description ? ": " + form.description : ""}`, amount: Number(form.amount), type: "out" }]);
+      setKas([...kas, { id: kasId, date: form.date, description: `Petty cash — ${holder?.name || "holder"}${form.description ? ": " + form.description : ""}`, amount: Number(form.amount), type: "out" }]);
       showToast(`Petty cash recorded for ${holder?.name || "holder"} + added to cash ledger!`);
     } else {
       // Truck and overhead expenses are paid from main cash balance
@@ -1843,46 +2393,19 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
 
   // ── Filtered data for chart + analysis ─────────────────────────────────────
   const dateFiltered = expenses.filter((e) => inDateRange(e.date));
-  const truckTotal = dateFiltered.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + e.amount, 0);
-  const overheadTotal = dateFiltered.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + e.amount, 0);
-  const driverTotal = dateFiltered.filter((e) => e.expenseType === "driver").reduce((s, e) => s + e.amount, 0);
-  // Petty cash top-ups are transfers into a holding balance, not expenses — actual spending from
-  // that balance is already recorded as truck/overhead/driver entries. Excluding "petty" here avoids
-  // double-counting the same rupiah once as a top-up and again as the expense it paid for.
+  const truckTotal = dateFiltered.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const overheadTotal = dateFiltered.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const driverTotal = dateFiltered.filter((e) => e.expenseType === "driver").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const grandTotal = truckTotal + overheadTotal + driverTotal;
   const periodLabel = filterPeriod === 'all' ? 'All time' : filterPeriod === 'custom' ? `${effectiveFrom || 'earliest'} → ${effectiveTo || 'today'}` : filterPeriod.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
-  // Aggregate by category for pie chart (truck + overhead + driver, excluding petty cash top-ups)
+  // Aggregate by category for pie chart — now matches grandTotal's scope
+  // (Truck + Overhead + Driver), so every expense counts and percentages
+  // sum to exactly 100%.
   const byCategory = {};
   for (const e of dateFiltered) {
-    const type = e.expenseType || "truck";
-    if (type === "truck" || type === "overhead" || type === "driver") {
-      byCategory[e.category] = (byCategory[e.category] || 0) + e.amount;
-    }
+    byCategory[e.category] = (byCategory[e.category] || 0) + (Number(e.amount) || 0);
   }
-  const categoryEntries = Object.entries(byCategory).sort((a, b) => b[1] - a[1]);
-
-  // Build SVG pie chart data (cumulative angles)
-  const pieData = [];
-  let cumulative = 0;
-  for (const [cat, amt] of categoryEntries) {
-    const pct = grandTotal > 0 ? amt / grandTotal : 0;
-    const startAngle = cumulative * 2 * Math.PI;
-    cumulative += pct;
-    const endAngle = cumulative * 2 * Math.PI;
-    pieData.push({ category: cat, amount: amt, pct, startAngle, endAngle, color: CAT_COLOR[cat] || "#6b7280" });
-  }
-
-  // Helper: SVG arc path for pie slice
-  const arcPath = (startAngle, endAngle, r = 80, cx = 100, cy = 100) => {
-    const x1 = cx + r * Math.sin(startAngle);
-    const y1 = cy - r * Math.cos(startAngle);
-    const x2 = cx + r * Math.sin(endAngle);
-    const y2 = cy - r * Math.cos(endAngle);
-    const largeArc = endAngle - startAngle > Math.PI ? 1 : 0;
-    return `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
-  };
-
   const sourceFiltered = sourceFilter === "import"
     ? dateFiltered.filter((e) => e.source === "import")
     : sourceFilter === "manual"
@@ -1894,17 +2417,18 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>EXPENSES</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Expenses</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Expense"}
         </button>
       </div>
 
+      <p className="editorial-caption">Recorded expense categories and payment activity. Expense ledger totals are not statutory profit and loss.</p>
       {/* Period Filter */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16, marginBottom: 20 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-          <div style={{ fontSize: 12, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Period Filter</div>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{periodLabel} · {dateFiltered.length} entries</div>
+          <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Period Filter</div>
+          <div style={{ fontSize: 11, color: "var(--muted)" }}>{periodLabel} · {dateFiltered.length} entries</div>
         </div>
         <div style={{ display: "flex", gap: 6, marginTop: 12, flexWrap: "wrap", alignItems: "center" }}>
           {[
@@ -1915,9 +2439,9 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
             { key: "custom",       label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => selectPeriod(p.key)} style={{
-              background: filterPeriod === p.key ? "#c8a86b" : "#1e2d3e",
-              color: filterPeriod === p.key ? "#162030" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${filterPeriod === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: filterPeriod === p.key ? "var(--gold)" : "var(--raised)",
+              color: filterPeriod === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${filterPeriod === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
             }}>
               {p.label}
@@ -1926,7 +2450,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
           {filterPeriod === 'custom' && (
             <>
               <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
-              <span style={{ color: "rgba(255,255,255,0.45)" }}>→</span>
+              <span style={{ color: "var(--muted)" }}>→</span>
               <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setFilterPeriod("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
@@ -1935,142 +2459,89 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
 
       {/* Summary cards */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16, marginBottom: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TRUCK / OPERATIONAL</div>
-          <div style={{ fontSize: 18, color: "#f59e0b" }}>{fmt(truckTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Truck / Operational</div>
+          <div style={{ fontSize: 18, color: "var(--orange)" }}>{fmt(truckTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OVERHEAD</div>
-          <div style={{ fontSize: 18, color: "#ec4899" }}>{fmt(overheadTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Overhead</div>
+          <div style={{ fontSize: 18, color: "var(--pink)" }}>{fmt(overheadTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>DRIVER COSTS (SANGU)</div>
-          <div style={{ fontSize: 18, color: "#a78bfa" }}>{fmt(driverTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Driver / Allowance</div>
+          <div style={{ fontSize: 18, color: "var(--purple)" }}>{fmt(driverTotal)}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>PETTY CASH TOP-UPS (excl. from total)</div>
-          <div style={{ fontSize: 18, color: "#c8a86b" }}>{fmt(dateFiltered.filter(e => e.expenseType === "petty").reduce((s, e) => s + e.amount, 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Petty Cash Top-Ups</div>
+          <div style={{ fontSize: 18, color: "var(--gold)" }}>{fmt(dateFiltered.filter(e => e.expenseType === "petty").reduce((s, e) => s + (Number(e.amount) || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 18 }}>
-          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL EXPENSES</div>
-          <div style={{ fontSize: 18, color: "#f87171", fontWeight: 600 }}>{fmt(grandTotal)}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 18 }}>
+          <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Total Expenses</div>
+          <div style={{ fontSize: 18, color: "var(--negative)", fontWeight: 600 }}>{fmt(grandTotal)}</div>
         </div>
       </div>
 
-      {/* Pie Chart + Breakdown */}
-      {grandTotal > 0 && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-          <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 16, textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700 }}>Expense Breakdown by Category</h3>
-          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "240px 1fr", gap: 30, alignItems: "center" }}>
-            {/* Pie chart */}
-            <div style={{ display: "flex", justifyContent: "center" }}>
-              <svg width="220" height="220" viewBox="0 0 200 200">
-                {pieData.length === 1 ? (
-                  <circle cx="100" cy="100" r="80" fill={pieData[0].color} />
-                ) : (
-                  pieData.map((slice, i) => (
-                    <path
-                      key={i}
-                      d={arcPath(slice.startAngle, slice.endAngle)}
-                      fill={slice.color}
-                      stroke="#162030"
-                      strokeWidth="1.5"
-                    >
-                      <title>{slice.category}: {fmt(slice.amount)} ({(slice.pct * 100).toFixed(1)}%)</title>
-                    </path>
-                  ))
-                )}
-                {/* Donut hole */}
-                <circle cx="100" cy="100" r="38" fill="#162030" />
-                <text x="100" y="95" textAnchor="middle" fontSize="9" fill="rgba(255,255,255,0.45)" fontFamily="Inter">TOTAL</text>
-                <text x="100" y="110" textAnchor="middle" fontSize="11" fill="#c8a86b" fontWeight="600" fontFamily="Inter">
-                  {grandTotal >= 1000000 ? `${(grandTotal / 1000000).toFixed(1)}M` : `${(grandTotal / 1000).toFixed(0)}K`}
-                </text>
-              </svg>
-            </div>
 
-            {/* Legend */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {categoryEntries.map(([cat, amt], i) => {
-                const pct = grandTotal > 0 ? (amt / grandTotal) * 100 : 0;
-                const color = CAT_COLOR[cat] || "#6b7280";
-                return (
-                  <div key={cat} style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <div style={{ width: 14, height: 14, background: color, borderRadius: 2, flexShrink: 0 }} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
-                        <span style={{ color: "#e2e8f0" }}>{cat}</span>
-                        <span style={{ color, fontWeight: 600 }}>{fmt(amt)} <span style={{ color: "rgba(255,255,255,0.45)", fontWeight: 400 }}>({pct.toFixed(1)}%)</span></span>
-                      </div>
-                      <div style={{ background: "rgba(255,255,255,0.08)", height: 4, borderRadius: 2 }}>
-                        <div style={{ width: `${pct}%`, background: color, height: 4, borderRadius: 2, transition: "width .4s" }} />
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Shared proportional expense breakdown */}
+      {Object.keys(byCategory).length > 0 && <ExpenseBreakdownChart byCategory={byCategory} marginBottom={20} />}
 
       {/* Add Expense Form — only when open */}
       {showAddForm && (
       <>
       {/* Type toggle */}
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        <button onClick={() => switchType("truck")} style={{ background: expenseType === "truck" ? "#f59e0b" : "#1e2d3e", color: expenseType === "truck" ? "#0c1420" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "truck" ? "#f59e0b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("truck")} style={{ background: expenseType === "truck" ? "var(--orange)" : "var(--raised)", color: expenseType === "truck" ? "var(--page)" : "var(--muted)", border: `1px solid ${expenseType === "truck" ? "var(--orange)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Truck Expense
         </button>
-        <button onClick={() => switchType("overhead")} style={{ background: expenseType === "overhead" ? "#ec4899" : "#1e2d3e", color: expenseType === "overhead" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "overhead" ? "#ec4899" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("overhead")} style={{ background: expenseType === "overhead" ? "var(--pink)" : "var(--raised)", color: expenseType === "overhead" ? "#fff" : "var(--muted)", border: `1px solid ${expenseType === "overhead" ? "var(--pink)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Overhead Expense
         </button>
-        <button onClick={() => switchType("petty")} style={{ background: expenseType === "petty" ? "#c8a86b" : "#1e2d3e", color: expenseType === "petty" ? "#0c1420" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "petty" ? "#c8a86b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("petty")} style={{ background: expenseType === "petty" ? "var(--gold)" : "var(--raised)", color: expenseType === "petty" ? "var(--page)" : "var(--muted)", border: `1px solid ${expenseType === "petty" ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Petty Cash Top-Up
         </button>
-        <button onClick={() => switchType("driver")} style={{ background: expenseType === "driver" ? "rgba(13,30,48,0.8)" : "#1e2d3e", color: expenseType === "driver" ? "#c8a86b" : "rgba(255,255,255,0.45)", border: `1px solid ${expenseType === "driver" ? "#c8a86b" : "rgba(255,255,255,0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+        <button onClick={() => switchType("driver")} style={{ background: expenseType === "driver" ? "rgba(13,30,48,0.8)" : "var(--raised)", color: expenseType === "driver" ? "var(--gold)" : "var(--muted)", border: `1px solid ${expenseType === "driver" ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "8px 18px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
           Driver Costs
         </button>
       </div>
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>
           Add {expenseType === "truck" ? "Truck" : expenseType === "overhead" ? "Overhead" : expenseType === "driver" ? "Driver Cost" : "Petty Cash Top-Up"}
         </h3>
         {expenseType === "driver" ? (
-          <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 13, padding: "12px 0" }}>
+          <div style={{ color: "var(--muted)", fontSize: 13, padding: "12px 0" }}>
             Driver costs are recorded automatically when you import a monthly CSV. They cannot be added manually.
           </div>
         ) : (
         <>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>CATEGORY</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Category</label>
             <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
               {categories.map((c) => <option key={c}>{c}</option>)}
             </select>
           </div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label>
             <input placeholder={expenseType === "truck" ? "e.g. spare parts, fuel, repairs" : "e.g. Driver salary - month, Office rent"} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
           </div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="250000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="250000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
           {expenseType === "truck" ? (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TRUCK *</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>TRUCK *</label>
               <select value={form.truck} onChange={(e) => setForm({ ...form, truck: e.target.value })}>
                 {trucks.map((t) => <option key={t}>{t}</option>)}
               </select>
             </div>
           ) : expenseType === "overhead" ? (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>VENDOR / PAID TO</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Vendor / Paid To</label>
               <input placeholder="e.g. John Smith, PLN, Indihome" value={form.vendor} onChange={(e) => setForm({ ...form, vendor: e.target.value })} />
             </div>
           ) : (
             <div>
-              <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>PETTY CASH HOLDER *</label>
+              <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>PETTY CASH HOLDER *</label>
               <select value={form.holderId} onChange={(e) => setForm({ ...form, holderId: e.target.value })}>
                 <option value="">— Select Holder —</option>
                 {pettyHolders.filter((h) => h.active).map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}
@@ -2078,7 +2549,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
             </div>
           )}
         </div>
-        <button onClick={addExpense} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
+        <button onClick={addExpense} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
           + Record {expenseType === "truck" ? "Truck" : expenseType === "overhead" ? "Overhead" : "Petty Cash"} Expense
         </button>
         </>
@@ -2087,19 +2558,19 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
       </>
       )}
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", textTransform: "uppercase", letterSpacing: 1 }}>All Expenses ({filtered.length})</h3>
+          <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>All Expenses ({filtered.length})</h3>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <div style={{ display: "flex", gap: 4, marginRight: 8 }}>
               {[{ key: "all", label: "All Sources" }, { key: "import", label: "From Import" }, { key: "manual", label: "Manual" }].map((f) => (
-                <button key={f.key} onClick={() => setSourceFilter(f.key)} style={{ background: sourceFilter === f.key ? "#c8a86b" : "transparent", color: sourceFilter === f.key ? "#fff" : "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
+                <button key={f.key} onClick={() => setSourceFilter(f.key)} style={{ background: sourceFilter === f.key ? "var(--gold)" : "transparent", color: sourceFilter === f.key ? "#fff" : "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
                   {f.label}
                 </button>
               ))}
             </div>
             {[{ key: "all", label: "All" }, { key: "truck", label: "Truck" }, { key: "overhead", label: "Overhead" }].map((f) => (
-              <button key={f.key} onClick={() => setFilter(f.key)} style={{ background: filter === f.key ? "#c8a86b" : "transparent", color: filter === f.key ? "#162030" : "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
+              <button key={f.key} onClick={() => setFilter(f.key)} style={{ background: filter === f.key ? "var(--gold)" : "transparent", color: filter === f.key ? "var(--panel)" : "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>
                 {f.label}
               </button>
             ))}
@@ -2108,7 +2579,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 700 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "TYPE", "CATEGORY", "DESCRIPTION", "TRUCK / VENDOR / HOLDER", "AMOUNT", ""].map((h) => (
                 <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "6px 8px", whiteSpace: "nowrap" }}>{h}</th>
               ))}
@@ -2120,9 +2591,9 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
               if (isEditing) {
                 const isOverheadEdit = editForm.expenseType === "overhead";
                 const editCategories = isOverheadEdit ? OVERHEAD_CATEGORIES : TRUCK_CATEGORIES;
-                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "#e2e8f0" };
+                const inputStyle = { width: "100%", padding: "4px 6px", fontSize: 11, background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", borderRadius: 3, color: "var(--ink)" };
                 return (
-                  <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                  <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                     <td style={{ padding: "6px 6px" }}><input type="date" value={editForm.date} onChange={(ev) => setEditForm({ ...editForm, date: ev.target.value })} style={inputStyle} /></td>
                     <td style={{ padding: "6px 6px" }}>
                       <select value={editForm.expenseType} onChange={(ev) => setEditForm({ ...editForm, expenseType: ev.target.value, category: ev.target.value === "overhead" ? "Salary" : "Fuel" })} style={inputStyle}>
@@ -2148,38 +2619,38 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                     </td>
                     <td style={{ padding: "6px 6px" }}><input type="number" value={editForm.amount} onChange={(ev) => setEditForm({ ...editForm, amount: ev.target.value })} style={{ ...inputStyle, textAlign: "right" }} /></td>
                     <td style={{ padding: "6px 4px", whiteSpace: "nowrap" }}>
-                      <button onClick={() => saveEdit(e.id)} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
-                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
+                      <button onClick={() => saveEdit(e.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }} title="Save">✓</button>
+                      <button onClick={cancelEdit} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Cancel">✕</button>
                     </td>
                   </tr>
                 );
               }
               const isOverhead = e.expenseType === "overhead";
               return (
-                <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                   <td style={{ padding: "8px 8px" }}>
                     {(() => {
                       const isDriver = e.expenseType === "driver";
                       const isPetty = e.expenseType === "petty";
-                      const bg = isDriver ? "rgba(255,255,255,0.06)" : isPetty ? "rgba(200,168,107,0.13)" : isOverhead ? "#7C8B6722" : "rgba(255,255,255,0.06)";
-                      const col = isDriver ? "#0d1e30" : isPetty ? "#c8a86b" : isOverhead ? "rgba(255,255,255,0.45)" : "#0d1e30";
+                      const bg = isDriver ? "rgba(var(--ink-rgb),0.06)" : isPetty ? "rgba(200,168,107,0.13)" : isOverhead ? "#7C8B6722" : "rgba(var(--ink-rgb),0.06)";
+                      const col = isDriver ? "var(--nav)" : isPetty ? "var(--gold)" : isOverhead ? "var(--muted)" : "var(--nav)";
                       const label = isDriver ? "Driver" : isPetty ? "Petty Cash" : isOverhead ? "Overhead" : "Truck";
-                      return <span className="tag" style={{ background: bg, color: col, border: `1px solid ${col}44` }}>{label}</span>;
+                      return <span className="tag" style={{ background: bg, color: col, border: `1px solid color-mix(in srgb, ${col} 27%, transparent)` }}>{label}</span>;
                     })()}
                   </td>
                   <td style={{ padding: "8px 8px" }}>
-                    <span className="tag" style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "rgba(255,255,255,0.45)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44` }}>
+                    <span className="tag" style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44` }}>
                       {e.category}
                     </span>
                   </td>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>{e.description}</td>
                   <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>
                     {e.expenseType === "petty"
-                      ? <span style={{ color: "#c8a86b" }}>{pettyHolders.find(h => h.id === e.holderId)?.name || "—"}</span>
-                      : isOverhead ? <span style={{ color: "rgba(255,255,255,0.45)" }}>{e.vendor || "—"}</span> : <span style={{ background:"rgba(96,165,250,0.12)", color:"#60a5fa", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{e.truck || "—"}</span>}
+                      ? <span style={{ color: "var(--gold)" }}>{pettyHolders.find(h => h.id === e.holderId)?.name || "—"}</span>
+                      : isOverhead ? <span style={{ color: "var(--muted)" }}>{e.vendor || "—"}</span> : <span style={{ background:"rgba(96,165,250,0.12)", color:"var(--blue)", padding:"2px 7px", borderRadius:3, fontFamily:"monospace", fontSize:11, fontWeight:700 }}>{e.truck || "—"}</span>}
                   </td>
-                  <td style={{ padding: "8px 8px", textAlign: "right", color: "#f87171", whiteSpace: "nowrap" }}>{fmt(e.amount)}</td>
+                  <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--negative)", whiteSpace: "nowrap" }}>{fmt(e.amount)}</td>
                   <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
                     {(() => {
                       const holder = pettyHolders.find(h => h.id === e.holderId);
@@ -2188,7 +2659,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                         return (
                           <button
                             onClick={() => setExpenses(expenses.map(x => x.id === e.id ? { ...x, holderId: "" } : x))}
-                            style={{ background: "rgba(200,168,107,0.13)", border: "1px solid rgba(200,168,107,0.4)", color: "#c8a86b", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
+                            style={{ background: "rgba(200,168,107,0.13)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--gold)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
                             title="Remove petty cash attribution"
                           >
                             {holder.name} ✓
@@ -2198,15 +2669,15 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                       return (
                         <button
                           onClick={() => { if (activeHolder) setExpenses(expenses.map(x => x.id === e.id ? { ...x, holderId: activeHolder.id } : x)); }}
-                          style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.12)", color: "rgba(255,255,255,0.25)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
+                          style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.12)", color: "var(--faint)", fontSize: 10, padding: "2px 6px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}
                           title="Attribute to petty cash"
                         >
                           + Petty
                         </button>
                       );
                     })()}
-                    <button onClick={() => startEdit(e)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
-                    <button onClick={() => deleteExpense(e.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
+                    <button onClick={() => startEdit(e)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }} title="Edit">Edit</button>
+                    <button onClick={() => deleteExpense(e.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }} title="Delete">Del</button>
                   </td>
                 </tr>
               );
@@ -2282,48 +2753,48 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
         return true;
       });
 
-  const periodCashIn  = filteredRows.filter(k => k.type === "in").reduce((s, k) => s + k.amount, 0);
-  const periodCashOut = filteredRows.filter(k => k.type === "out").reduce((s, k) => s + k.amount, 0);
+  const periodCashIn  = filteredRows.filter(k => k.type === "in").reduce((s, k) => s + (Number(k.amount) || 0), 0);
+  const periodCashOut = filteredRows.filter(k => k.type === "out").reduce((s, k) => s + (Number(k.amount) || 0), 0);
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>CASH LEDGER</h2>
-        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "#c8a86b", color: showAddForm ? "rgba(255,255,255,0.5)" : "#fff", border: showAddForm ? "1px solid rgba(255,255,255,0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Cash Ledger</h2>
+        <button onClick={() => setShowAddForm(!showAddForm)} style={{ background: showAddForm ? "transparent" : "var(--gold)", color: showAddForm ? "var(--muted)" : "var(--on-accent)", border: showAddForm ? "1px solid rgba(var(--ink-rgb),0.15)" : "none", padding: "9px 18px", borderRadius: 5, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
           {showAddForm ? "✕ Cancel" : "+ New Entry"}
         </button>
       </div>
 
       {/* All-time cash summary strip */}
-      <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", background:"#162030", borderRadius:8, border:"1px solid rgba(255,255,255,0.08)", overflow:"hidden", marginBottom: kasFilter !== 'all' ? 0 : 16 }}>
-        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)", borderBottom: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Cash In (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#34d399" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
+      <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", background:"var(--panel)", borderRadius:8, border:"1px solid rgba(var(--ink-rgb),0.08)", overflow:"hidden", marginBottom: kasFilter !== 'all' ? 0 : 16 }}>
+        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash In (All Time)</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--positive)" }}>{fmt(kas.filter(k=>k.type==="in").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
-        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)", borderBottom: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Cash Out (All Time)</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#f87171" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
+        <div style={{ flex:1, padding:"14px 18px", borderRight: isMobile ? "none" : "1px solid rgba(var(--ink-rgb),0.08)", borderBottom: isMobile ? "1px solid rgba(var(--ink-rgb),0.08)" : "none" }}>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Cash Out (All Time)</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--negative)" }}>{fmt(kas.filter(k=>k.type==="out").reduce((s,k)=>s+k.amount,0))}</div>
         </div>
         <div style={{ flex:1, padding:"14px 18px", background:"rgba(200,168,107,0.06)" }}>
-          <div style={{ fontSize:10, fontWeight:700, color:"rgba(255,255,255,0.4)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:5 }}>Balance</div>
-          <div style={{ fontFamily:"'Montserrat',sans-serif", fontSize:18, fontWeight:700, color:"#c8a86b" }}>{fmt(kasBalance)}</div>
+          <div style={{ fontSize:10, fontWeight:700, color:"var(--muted)", textTransform:"none", letterSpacing:"1px", marginBottom:5 }}>Balance</div>
+          <div style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:18, fontWeight:700, color:"var(--gold)" }}>{fmt(kasBalance)}</div>
         </div>
       </div>
       {kasFilter !== 'all' && (
-        <div style={{ background:"#1e2d3e", border:"1px solid rgba(255,255,255,0.08)", borderTop:"none", borderRadius:"0 0 8px 8px", padding:"8px 18px", marginBottom:16, fontSize:11, color:"rgba(255,255,255,0.45)", display:"flex", gap:20, flexWrap:"wrap" }}>
+        <div style={{ background:"var(--raised)", border:"1px solid rgba(var(--ink-rgb),0.08)", borderTop:"none", borderRadius:"0 0 8px 8px", padding:"8px 18px", marginBottom:16, fontSize:11, color:"var(--muted)", display:"flex", gap:20, flexWrap:"wrap" }}>
           <span>Period total:</span>
-          <span style={{ color:"#34d399" }}>Cash In {fmt(periodCashIn)}</span>
-          <span style={{ color:"rgba(255,255,255,0.3)" }}>·</span>
-          <span style={{ color:"#f87171" }}>Cash Out {fmt(periodCashOut)}</span>
-          <span style={{ color:"rgba(255,255,255,0.3)" }}>·</span>
-          <span style={{ color:"#c8a86b" }}>Net {fmt(periodCashIn - periodCashOut)}</span>
+          <span style={{ color:"var(--positive)" }}>Cash In {fmt(periodCashIn)}</span>
+          <span style={{ color:"var(--faint)" }}>·</span>
+          <span style={{ color:"var(--negative)" }}>Cash Out {fmt(periodCashOut)}</span>
+          <span style={{ color:"var(--faint)" }}>·</span>
+          <span style={{ color:"var(--gold)" }}>Net {fmt(periodCashIn - periodCashOut)}</span>
         </div>
       )}
 
       {/* Period Filter */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14, marginBottom: 16 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14, marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          <span style={{ fontSize: 11, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5, marginRight: 6 }}>Period:</span>
+          <span style={{ fontSize: 11, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5, marginRight: 6 }}>Period:</span>
           {[
             { key: "all",          label: "All Time" },
             { key: "this-month",   label: "This Month" },
@@ -2332,9 +2803,9 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
             { key: "custom",       label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => selectKasPeriod(p.key)} style={{
-              background: kasFilter === p.key ? "#c8a86b" : "#1e2d3e",
-              color: kasFilter === p.key ? "#162030" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${kasFilter === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: kasFilter === p.key ? "var(--gold)" : "var(--raised)",
+              color: kasFilter === p.key ? "var(--panel)" : "var(--muted)",
+              border: `1px solid ${kasFilter === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "5px 12px", borderRadius: 20, fontSize: 11, fontWeight: 600, cursor: "pointer"
             }}>
               {p.label}
@@ -2343,7 +2814,7 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
           {kasFilter === 'custom' && (
             <>
               <input type="date" value={kasFrom} onChange={(e) => { setKasFrom(e.target.value); setKasFilter("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
-              <span style={{ color: "rgba(255,255,255,0.45)" }}>→</span>
+              <span style={{ color: "var(--muted)" }}>→</span>
               <input type="date" value={kasTo} onChange={(e) => { setKasTo(e.target.value); setKasFilter("custom"); }} style={{ width: 130, padding: "5px 8px", fontSize: 11 }} />
             </>
           )}
@@ -2352,32 +2823,32 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
 
       {/* Add Cash Entry Form — only when open */}
       {showAddForm && (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add Cash Entry</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add Cash Entry</h3>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TYPE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Type</label>
             <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
               <option value="in">Cash In</option>
               <option value="out">Cash Out</option>
             </select>
           </div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label><input placeholder="KAS IN / EXPENSE..." value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
-          <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="3000000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>DESCRIPTION *</label><input placeholder="KAS IN / EXPENSE..." value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
+          <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="3000000" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
         </div>
-        <button onClick={addKas} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
+        <button onClick={addKas} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 600, fontSize: 13 }}>
           + Add Entry
         </button>
       </div>
       )}
 
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-        <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Cash Ledger {kasFilter !== 'all' ? `(${filteredRows.length} entries in period)` : `(${rows.length} total)`}</h3>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+        <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Cash Ledger {kasFilter !== 'all' ? `(${filteredRows.length} entries in period)` : `(${rows.length} total)`}</h3>
         <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 480 }}>
           <thead>
-            <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+            <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "DESCRIPTION", "CASH IN", "CASH OUT", "BALANCE", ""].map((h) => (
                 <th key={h} style={{ textAlign: ["CASH IN", "CASH OUT", "BALANCE"].includes(h) ? "right" : "left", padding: "6px 8px" }}>{h}</th>
               ))}
@@ -2385,13 +2856,13 @@ function Kas({ kas, setKas, showToast, kasBalance, guardedDelete, logActivity })
           </thead>
           <tbody>
             {filteredRows.map((k) => (
-              <tr key={k.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+              <tr key={k.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                 <td style={{ padding: "8px 8px" }}>{k.date}</td>
                 <td style={{ padding: "8px 8px" }}>{k.description}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#34d399" }}>{k.type === "in" ? fmt(k.amount) : "—"}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#f87171" }}>{k.type === "out" ? fmt(k.amount) : "—"}</td>
-                <td style={{ padding: "8px 8px", textAlign: "right", color: "#c8a86b" }}>{fmt(k.balance)}</td>
-                <td><button onClick={() => guardedDelete(`Delete cash entry: ${k.description}?`, () => { setKas(kas.filter((x) => x.id !== k.id)); logActivity("delete", "cash", k.description); showToast("Entry deleted"); })} style={{ background: "none", border: "none", color: "rgba(255,255,255,0.25)", fontSize: 14, padding: "2px 6px" }}>✕</button></td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--positive)" }}>{k.type === "in" ? fmt(k.amount) : "—"}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--negative)" }}>{k.type === "out" ? fmt(k.amount) : "—"}</td>
+                <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--gold)" }}>{fmt(k.balance)}</td>
+                <td><button onClick={() => guardedDelete(`Delete cash entry: ${k.description}?`, () => { setKas(kas.filter((x) => x.id !== k.id)); logActivity("delete", "cash", k.description); showToast("Entry deleted"); })} style={{ background: "none", border: "none", color: "var(--faint)", fontSize: 14, padding: "2px 6px" }}>✕</button></td>
               </tr>
             ))}
           </tbody>
@@ -2422,10 +2893,10 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
   // ── Calculations ─────────────────────────────────────────────────────────
   const getHolderStats = (holder) => {
     const topups = pettyTopups.filter((t) => t.holderId === holder.id).sort((a, b) => a.date.localeCompare(b.date));
-    const totalTopup = topups.reduce((s, t) => s + t.amount, 0);
+    const totalTopup = topups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
     // Spending = all expenses tagged to this holder (manual or imported)
     const holderExpenses = expenses.filter((e) => e.holderId === holder.id).sort((a, b) => a.date.localeCompare(b.date));
-    const spending = holderExpenses.reduce((s, e) => s + e.amount, 0);
+    const spending = holderExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
     const balance = totalTopup - spending;
     return { topups, totalTopup, spending, balance, holderExpenses };
   };
@@ -2434,7 +2905,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
   const unassignedExpenses = expenses.filter((e) => e.holderId === "unassigned");
 
   // Grand totals
-  const grandTopup   = pettyTopups.reduce((s, t) => s + t.amount, 0);
+  const grandTopup   = pettyTopups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
   const grandBalance = pettyHolders.filter((h) => h.active).reduce((s, h) => {
     const { balance } = getHolderStats(h);
     return s + balance;
@@ -2482,36 +2953,51 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
   };
 
   const addTopup = () => {
-    if (!topupForm.holderId || !topupForm.amount) { showToast("Select a holder and enter amount", "error"); return; }
+    if (!topupForm.holderId || !Number.isFinite(Number(topupForm.amount)) || Number(topupForm.amount) <= 0) { showToast("Select a holder and enter amount", "error"); return; }
     const holderName = pettyHolders.find(h=>h.id===topupForm.holderId)?.name || "";
-    const newTopup = { id: genId(), holderId: topupForm.holderId, date: topupForm.date, amount: Number(topupForm.amount), note: topupForm.note };
+    const kasId = genId();
+    const newTopup = { id: genId(), kasId, holderId: topupForm.holderId, date: topupForm.date, amount: Number(topupForm.amount), note: topupForm.note };
     setPettyTopups([...pettyTopups, newTopup]);
     // Also record as cash-out in the main cash ledger
-    setKas([...kas, { id: genId(), date: topupForm.date, description: `Petty cash top-up — ${holderName}${topupForm.note ? " · " + topupForm.note : ""}`, amount: Number(topupForm.amount), type: "out" }]);
+    setKas([...kas, { id: kasId, date: topupForm.date, description: `Petty cash top-up — ${holderName}${topupForm.note ? " · " + topupForm.note : ""}`, amount: Number(topupForm.amount), type: "out" }]);
     logActivity("add", "petty topup", `Top-up for ${holderName}${topupForm.note ? ": " + topupForm.note : ""}`);
     setTopupForm({ holderId: topupForm.holderId, date: today(), amount: "", note: "" });
     showToast("Top-up recorded + added to cash ledger!");
   };
 
   const saveEditTopup = () => {
-    setPettyTopups(pettyTopups.map((t) => t.id === editTopupId ? { ...t, date: editTopupForm.date, amount: Number(editTopupForm.amount) || 0, note: editTopupForm.note } : t));
-    setEditTopupId(null);
-    showToast("Top-up updated!");
+    const topup = pettyTopups.find((t) => t.id === editTopupId);
+    const holderName = pettyHolders.find((h) => h.id === topup?.holderId)?.name || "";
+    try {
+      const next = planTopupChange(pettyTopups, kas, editTopupId, {
+        ...editTopupForm,
+        description: `Petty cash top-up — ${holderName}${editTopupForm.note ? " · " + editTopupForm.note : ""}`,
+      });
+      setPettyTopups(next.topups);
+      setKas(next.cashEntries);
+      logActivity("edit", "petty topup", `Updated top-up and cash entry for ${holderName}`);
+      setEditTopupId(null);
+      showToast("Top-up and cash ledger updated!");
+    } catch (err) { showToast(err.message, "error"); }
   };
 
   const deleteTopup = (id) => {
     const topup = pettyTopups.find((t) => t.id === id);
-    guardedDelete("Delete this top-up? The matching cash ledger entry is NOT automatically removed.", () => {
-      setPettyTopups(pettyTopups.filter((t) => t.id !== id));
-      logActivity("delete", "petty topup", `Top-up deleted${topup?.note ? ": " + topup.note : ""}`);
-      showToast("Top-up deleted");
+    guardedDelete("Delete this top-up and its linked cash ledger entry?", () => {
+      try {
+        const next = planTopupChange(pettyTopups, kas, id, null);
+        setPettyTopups(next.topups);
+        setKas(next.cashEntries);
+        logActivity("delete", "petty topup", `Deleted top-up and cash entry${topup?.note ? ": " + topup.note : ""}`);
+        showToast("Top-up and cash ledger entry deleted");
+      } catch (err) { showToast(err.message, "error"); }
     });
   };
 
   const [filterMonth, setFilterMonth] = useState("");
 
-  const iStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
-  const inputStyle = { background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", padding: "8px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
+  const iStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
+  const inputStyle = { background: "var(--raised)", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--ink)", padding: "8px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
 
   const currentHolder = activeHolder ? pettyHolders.find((h) => h.id === activeHolder) : null;
 
@@ -2520,16 +3006,16 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           {activeHolder && (
-            <button onClick={() => setActiveHolder(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.45)", padding: "5px 10px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+            <button onClick={() => setActiveHolder(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--muted)", padding: "5px 10px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
               ← Back
             </button>
           )}
-          <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>
+          <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>
             PETTY CASH {currentHolder ? `— ${currentHolder.name}` : ""}
           </h2>
         </div>
         {!activeHolder && (
-          <button onClick={() => setAddingHolder(!addingHolder)} style={{ background: addingHolder ? "rgba(255,255,255,0.25)" : "#c8a86b", color: addingHolder ? "rgba(255,255,255,0.45)" : "#162030", border: "none", padding: "8px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+          <button onClick={() => setAddingHolder(!addingHolder)} style={{ background: addingHolder ? "var(--faint)" : "var(--gold)", color: addingHolder ? "var(--muted)" : "var(--panel)", border: "none", padding: "8px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
             {addingHolder ? "✕ Cancel" : "+ Add Holder"}
           </button>
         )}
@@ -2540,19 +3026,19 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
         <>
           {/* Add holder form */}
           {addingHolder && (
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-              <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 14, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>New Petty Cash Holder</h3>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+              <h3 style={{ fontSize: 12, color: "var(--gold)", marginBottom: 14, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>New Petty Cash Holder</h3>
               <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 2fr", gap: 12 }}>
                 <div>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NAME *</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>NAME *</label>
                   <input placeholder="Holder name" value={newHolderForm.name} onChange={(e) => setNewHolderForm({ ...newHolderForm, name: e.target.value })} style={inputStyle} />
                 </div>
                 <div>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NOTES</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Notes</label>
                   <input placeholder="e.g. Handles daily operational expenses" value={newHolderForm.notes} onChange={(e) => setNewHolderForm({ ...newHolderForm, notes: e.target.value })} style={inputStyle} />
                 </div>
               </div>
-              <button onClick={addHolder} style={{ marginTop: 12, background: "#c8a86b", color: "#fff", border: "none", padding: "9px 22px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+              <button onClick={addHolder} style={{ marginTop: 12, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 22px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
                 + Add Holder
               </button>
             </div>
@@ -2560,41 +3046,41 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
 
           {/* Summary cards */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 24 }}>
-            <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TOPPED UP</div>
-              <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(grandTopup)}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Topped Up</div>
+              <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(grandTopup)}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL OUTSTANDING BALANCE</div>
-              <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 600 }}>{fmt(grandBalance)}</div>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>across {pettyHolders.filter(h=>h.active).length} active holder{pettyHolders.filter(h=>h.active).length !== 1 ? "s" : ""}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Outstanding Balance</div>
+              <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 600 }}>{fmt(grandBalance)}</div>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>across {pettyHolders.filter(h=>h.active).length} active holder{pettyHolders.filter(h=>h.active).length !== 1 ? "s" : ""}</div>
             </div>
           </div>
 
           {/* Holder cards */}
           {/* Unassigned imported expenses */}
           {unassignedExpenses.length > 0 && (
-            <div style={{ background: "rgba(245,158,11,0.06)", border: "1px solid #f59e0b66", borderRadius: 8, padding: 16, marginBottom: 16 }}>
+            <div style={{ background: "rgba(245,158,11,0.06)", border: "1px solid color-mix(in srgb, var(--orange) 40%, transparent)", borderRadius: 8, padding: 16, marginBottom: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                 <div>
-                  <div style={{ fontSize: 12, color: "#f59e0b", fontWeight: 700 }}>⚠ {unassignedExpenses.length} Unassigned Expense{unassignedExpenses.length !== 1 ? "s" : ""}</div>
-                  <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>These were imported but could not be auto-assigned (multiple active holders). Assign them to a holder below.</div>
+                  <div style={{ fontSize: 12, color: "var(--orange)", fontWeight: 700 }}>⚠ {unassignedExpenses.length} Unassigned Expense{unassignedExpenses.length !== 1 ? "s" : ""}</div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>These were imported but could not be auto-assigned (multiple active holders). Assign them to a holder below.</div>
                 </div>
-                <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 700 }}>{fmt(unassignedExpenses.reduce((s,e) => s + e.amount, 0))}</div>
+                <div style={{ fontSize: 14, color: "var(--orange)", fontWeight: 700 }}>{fmt(unassignedExpenses.reduce((s,e) => s + (Number(e.amount) || 0), 0))}</div>
               </div>
               <div style={{ maxHeight: 160, overflowY: "auto" }}>
                 {unassignedExpenses.map((e) => (
-                  <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid rgba(255,255,255,0.08)", fontSize: 12 }}>
-                    <span style={{ color: "rgba(255,255,255,0.45)" }}>{e.date} · {e.description}</span>
+                  <div key={e.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 12 }}>
+                    <span style={{ color: "var(--muted)" }}>{e.date} · {e.description}</span>
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "#f59e0b" }}>{fmt(e.amount)}</span>
+                      <span style={{ color: "var(--orange)" }}>{fmt(e.amount)}</span>
                       <select
                         value=""
                         onChange={(ev) => {
                           if (!ev.target.value) return;
                           setExpenses(expenses.map((x) => x.id === e.id ? { ...x, holderId: ev.target.value } : x));
                         }}
-                        style={{ background: "#1e2d3e", border: "1px solid #f59e0b66", color: "#f59e0b", padding: "3px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit" }}
+                        style={{ background: "var(--raised)", border: "1px solid color-mix(in srgb, var(--orange) 40%, transparent)", color: "var(--orange)", padding: "3px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit" }}
                       >
                         <option value="">Assign to…</option>
                         {pettyHolders.filter((h) => h.active).map((h) => (
@@ -2612,7 +3098,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                     setExpenses(expenses.map((e) => e.holderId === "unassigned" ? { ...e, holderId: firstHolder.id } : e));
                     showToast(`All assigned to ${firstHolder.name}`);
                   }}
-                  style={{ marginTop: 10, background: "#f59e0b", color: "#fff", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  style={{ marginTop: 10, background: "var(--orange)", color: "var(--on-solid)", border: "none", padding: "6px 14px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
                 >
                   Assign all to {pettyHolders.filter((h) => h.active)[0]?.name}
                 </button>
@@ -2621,7 +3107,7 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
           )}
 
           {pettyHolders.length === 0 ? (
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "rgba(255,255,255,0.45)" }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "var(--muted)" }}>
               <div style={{ fontSize: 32, marginBottom: 12 }}>👛</div>
               <div style={{ fontSize: 14, marginBottom: 6 }}>No petty cash holders yet</div>
               <div style={{ fontSize: 12 }}>Click "+ Add Holder" to get started</div>
@@ -2632,91 +3118,92 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                 const { totalTopup, spending, balance, topups } = getHolderStats(h);
                 const isEditing = editHolderId === h.id;
                 return (
-                  <div key={h.id} style={{ background: "#162030", border: `1px solid ${h.active ? "rgba(255,255,255,0.08)" : "#1e2d3e"}`, borderRadius: 8, padding: 20, opacity: h.active ? 1 : 0.55 }}>
+                  <div key={h.id} style={{ background: "var(--panel)", border: `1px solid ${h.active ? "rgba(var(--ink-rgb),0.08)" : "var(--raised)"}`, borderRadius: 8, padding: 20, opacity: h.active ? 1 : 0.55 }}>
                     <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", justifyContent: "space-between", alignItems: isMobile ? "stretch" : "start", marginBottom: 14, gap: isMobile ? 10 : 0 }}>
                       <div style={{ flex: 1 }}>
                         {isEditing ? (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                             <input value={editHolderForm.name} onChange={(e) => setEditHolderForm({ ...editHolderForm, name: e.target.value })} style={{ ...iStyle, fontSize: 14, fontWeight: 700, width: 140 }} />
                             <input value={editHolderForm.notes} onChange={(e) => setEditHolderForm({ ...editHolderForm, notes: e.target.value })} style={{ ...iStyle, flex: 1, minWidth: 120 }} placeholder="Notes" />
-                            <button onClick={saveEditHolder} style={{ background: "#34d399", border: "none", color: "#fff", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
-                            <button onClick={() => setEditHolderId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "4px 10px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditHolder} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                            <button onClick={() => setEditHolderId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "4px 10px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>✕</button>
                           </div>
                         ) : (
                           <>
-                            <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", fontWeight: 700 }}>{h.name}</div>
-                            {h.notes && <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>{h.notes}</div>}
+                            <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 16, color: "var(--gold)", fontWeight: 700 }}>{h.name}</div>
+                            {h.notes && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{h.notes}</div>}
                           </>
                         )}
                       </div>
                       {!isEditing && (
                         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 10, background: h.active ? "rgba(52,211,153,0.1)" : "#6b728022", color: h.active ? "#34d399" : "rgba(255,255,255,0.45)", border: `1px solid ${h.active ? "#4A643C44" : "#6b728044"}`, padding: "2px 8px", borderRadius: 3 }}>
+                          <span style={{ fontSize: 10, background: h.active ? "rgba(52,211,153,0.1)" : "#6b728022", color: h.active ? "var(--positive)" : "var(--muted)", border: `1px solid ${h.active ? "#4A643C44" : "#6b728044"}`, padding: "2px 8px", borderRadius: 3 }}>
                             {h.active ? "ACTIVE" : "INACTIVE"}
                           </span>
-                          <button onClick={() => setActiveHolder(h.id)} style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>
+                          <button onClick={() => setActiveHolder(h.id)} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 12, cursor: "pointer", fontWeight: 600 }}>
                             View Details →
                           </button>
-                          <button onClick={() => { setEditHolderId(h.id); setEditHolderForm({ name: h.name, notes: h.notes || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>Edit</button>
-                          {h.active && <button onClick={() => deactivateHolder(h.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Deactivate">⊗</button>}
-                          {!h.active && <button onClick={() => setPettyHolders(pettyHolders.map((x) => x.id === h.id ? { ...x, active: true } : x))} style={{ background: "transparent", border: "1px solid rgba(52,211,153,0.25)", color: "#34d399", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Reactivate">↺</button>}
+                          <button onClick={() => { setEditHolderId(h.id); setEditHolderForm({ name: h.name, notes: h.notes || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }}>Edit</button>
+                          {h.active && <button onClick={() => deactivateHolder(h.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Deactivate">⊗</button>}
+                          {!h.active && <button onClick={() => setPettyHolders(pettyHolders.map((x) => x.id === h.id ? { ...x, active: true } : x))} style={{ background: "transparent", border: "1px solid rgba(52,211,153,0.25)", color: "var(--positive)", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Reactivate">↺</button>}
                           <button onClick={() => deleteHolder(h.id)} style={{ background: "transparent", border: "1px solid #ef444488", color: "#ef444488", padding: "4px 8px", borderRadius: 3, fontSize: 12, cursor: "pointer" }} title="Delete permanently">Del</button>
                         </div>
                       )}
                     </div>
 
                     {/* Stats row */}
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 12, background: "#0c1420", borderRadius: 6, padding: 12 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 12, background: "var(--page)", borderRadius: 6, padding: 12 }}>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL TOPPED UP</div>
-                        <div style={{ fontSize: 15, color: "#60a5fa", fontWeight: 600 }}>{fmt(totalTopup)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>{topups.length} disbursement{topups.length !== 1 ? "s" : ""}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Total Topped Up</div>
+                        <div style={{ fontSize: 15, color: "var(--blue)", fontWeight: 600 }}>{fmt(totalTopup)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>{topups.length} disbursement{topups.length !== 1 ? "s" : ""}</div>
                       </div>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>REPORTED SPENDING</div>
-                        <div style={{ fontSize: 15, color: "#f87171", fontWeight: 600 }}>{fmt(spending)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>from expense log</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Reported Spending</div>
+                        <div style={{ fontSize: 15, color: "var(--negative)", fontWeight: 600 }}>{fmt(spending)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>from expense log</div>
                       </div>
                       <div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>BALANCE OUTSTANDING</div>
-                        <div style={{ fontSize: 15, color: balance > 0 ? "#c8a86b" : "#34d399", fontWeight: 600 }}>{fmt(balance)}</div>
-                        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>{balance > 0 ? "still with holder" : "fully accounted"}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)" }}>Balance Outstanding</div>
+                        <div style={{ fontSize: 15, color: balance > 0 ? "var(--gold)" : "var(--positive)", fontWeight: 600 }}>{fmt(balance)}</div>
+                        <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>{balance > 0 ? "still with holder" : "fully accounted"}</div>
                       </div>
                     </div>
 
                     {/* OPT 3 — Quick Top-Up inline */}
                     {h.active && (
-                    <div style={{ borderTop:"1px solid rgba(255,255,255,0.07)", marginTop:10, paddingTop:10 }}>
-                      <div style={{ fontSize:9, fontWeight:700, color:"rgba(255,255,255,0.3)", textTransform:"uppercase", letterSpacing:"1px", marginBottom:7 }}>Quick Top-Up</div>
+                    <div style={{ borderTop:"1px solid rgba(var(--ink-rgb),0.07)", marginTop:10, paddingTop:10 }}>
+                      <div style={{ fontSize:9, fontWeight:700, color:"var(--faint)", textTransform:"none", letterSpacing:"1px", marginBottom:7 }}>Quick Top-Up</div>
                       <div style={{ display:"flex", gap:6, alignItems:"flex-end" }}>
                         <div style={{ flex:1 }}>
                           <input
                             type="number" placeholder="Amount (Rp)"
                             id={`quick-topup-amt-${h.id}`}
-                            style={{ width:"100%", padding:"5px 8px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:4, fontSize:11, color:"#e2e8f0", fontFamily:"inherit" }}
+                            style={{ width:"100%", padding:"5px 8px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:4, fontSize:11, color:"var(--ink)", fontFamily:"inherit" }}
                           />
                         </div>
                         <div style={{ flex:1 }}>
                           <input
                             type="text" placeholder="Note (optional)"
                             id={`quick-topup-note-${h.id}`}
-                            style={{ width:"100%", padding:"5px 8px", background:"#0f1c2a", border:"1px solid rgba(255,255,255,0.12)", borderRadius:4, fontSize:11, color:"#e2e8f0", fontFamily:"inherit" }}
+                            style={{ width:"100%", padding:"5px 8px", background:"var(--input)", border:"1px solid rgba(var(--ink-rgb),0.12)", borderRadius:4, fontSize:11, color:"var(--ink)", fontFamily:"inherit" }}
                           />
                         </div>
                         <button
                           onClick={() => {
                             const amt = Number(document.getElementById(`quick-topup-amt-${h.id}`)?.value);
                             const note = document.getElementById(`quick-topup-note-${h.id}`)?.value || "";
-                            if (!amt) return;
-                            const newTopup = { id: genId(), holderId: h.id, date: today(), amount: amt, note };
+                            if (!Number.isFinite(amt) || amt <= 0) return;
+                            const kasId = genId();
+                            const newTopup = { id: genId(), kasId, holderId: h.id, date: today(), amount: amt, note };
                             setPettyTopups([...pettyTopups, newTopup]);
-                            setKas([...kas, { id: genId(), date: today(), description: `Petty cash top-up — ${h.name}${note ? " · "+note : ""}`, amount: amt, type: "out" }]);
+                            setKas([...kas, { id: kasId, date: today(), description: `Petty cash top-up — ${h.name}${note ? " · "+note : ""}`, amount: amt, type: "out" }]);
                             logActivity("add", "petty topup", `Quick top-up for ${h.name}`);
                             if (document.getElementById(`quick-topup-amt-${h.id}`)) document.getElementById(`quick-topup-amt-${h.id}`).value = "";
                             if (document.getElementById(`quick-topup-note-${h.id}`)) document.getElementById(`quick-topup-note-${h.id}`).value = "";
                             showToast(`Top-up recorded for ${h.name}!`);
                           }}
-                          style={{ background:"#c8a86b", border:"none", color:"#fff", padding:"6px 12px", borderRadius:4, fontSize:11, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap", fontFamily:"inherit" }}
+                          style={{ background:"var(--gold)", border:"none", color:"var(--on-accent)", padding:"6px 12px", borderRadius:4, fontSize:11, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap", fontFamily:"inherit" }}
                         >
                           + Top Up
                         </button>
@@ -2741,64 +3228,64 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
 
         const driverExp = filtered.filter(e => e.expenseType === "driver").sort((a, b) => a.date.localeCompare(b.date));
         const otherExp  = filtered.filter(e => e.expenseType !== "driver").sort((a, b) => a.date.localeCompare(b.date));
-        const driverTotal = driverExp.reduce((s, e) => s + e.amount, 0);
-        const otherTotal  = otherExp.reduce((s, e) => s + e.amount, 0);
+        const driverTotal = driverExp.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+        const otherTotal  = otherExp.reduce((s, e) => s + (Number(e.amount) || 0), 0);
         const filteredTotal = driverTotal + otherTotal;
 
         return (
           <div>
             {/* Summary */}
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12, marginBottom: 20 }}>
-              <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TOPPED UP</div>
-                <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(totalTopup)}</div>
+              <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Topped Up</div>
+                <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(totalTopup)}</div>
               </div>
-              <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REPORTED SPENDING</div>
-                <div style={{ fontSize: 18, color: "#f87171", fontWeight: 600 }}>{fmt(spending)}</div>
+              <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Reported Spending</div>
+                <div style={{ fontSize: 18, color: "var(--negative)", fontWeight: 600 }}>{fmt(spending)}</div>
               </div>
-              <div style={{ background: "#162030", border: `1px solid ${balance > 0 ? "#A3915944" : "#4A643C44"}`, borderRadius: 8, padding: 16 }}>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>BALANCE OUTSTANDING</div>
-                <div style={{ fontSize: 18, color: balance > 0 ? "#c8a86b" : "#34d399", fontWeight: 700 }}>{fmt(balance)}</div>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>{balance > 0 ? `${currentHolder.name} still holds this amount` : "Fully accounted ✓"}</div>
+              <div style={{ background: "var(--panel)", border: `1px solid ${balance > 0 ? "#A3915944" : "#4A643C44"}`, borderRadius: 8, padding: 16 }}>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Balance Outstanding</div>
+                <div style={{ fontSize: 18, color: balance > 0 ? "var(--gold)" : "var(--positive)", fontWeight: 700 }}>{fmt(balance)}</div>
+                <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>{balance > 0 ? `${currentHolder.name} still holds this amount` : "Fully accounted ✓"}</div>
               </div>
             </div>
 
             {/* Top-up history */}
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 16 }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-                <h3 style={{ fontSize: 12, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <h3 style={{ fontSize: 12, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Top-up History ({topups.length})
                 </h3>
               </div>
 
               {/* Add top-up */}
-              <div style={{ background: "#0c1420", borderRadius: 6, padding: 14, marginBottom: 14 }}>
-                <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Record a new top-up for {currentHolder.name}</div>
+              <div style={{ background: "var(--page)", borderRadius: 6, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>Record a new top-up for {currentHolder.name}</div>
                 <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr auto", gap: 10, alignItems: "end" }}>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>DATE</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Date</label>
                     <input type="date" value={topupForm.date} onChange={(e) => setTopupForm({ ...topupForm, date: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
                     <input type="number" placeholder="3000000" value={topupForm.amount} onChange={(e) => setTopupForm({ ...topupForm, amount: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
                   <div>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>NOTE</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Note</label>
                     <input placeholder="e.g. Operating cash May (3)" value={topupForm.note} onChange={(e) => setTopupForm({ ...topupForm, note: e.target.value, holderId: currentHolder.id })} style={iStyle} />
                   </div>
-                  <button onClick={() => { setTopupForm({ ...topupForm, holderId: currentHolder.id }); addTopup(); }} style={{ background: "#c8a86b", border: "none", color: "#fff", padding: "7px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>+ Top Up</button>
+                  <button onClick={() => { setTopupForm({ ...topupForm, holderId: currentHolder.id }); addTopup(); }} style={{ background: "var(--gold)", border: "none", color: "var(--on-accent)", padding: "7px 16px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>+ Top Up</button>
                 </div>
               </div>
 
               {topups.length === 0 ? (
-                <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "10px 0" }}>No top-ups yet.</div>
+                <div style={{ color: "var(--muted)", fontSize: 12, padding: "10px 0" }}>No top-ups yet.</div>
               ) : (
                 <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                   <thead>
-                    <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                    <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                       {["DATE", "NOTE", "AMOUNT", ""].map((h) => (
                         <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                       ))}
@@ -2808,33 +3295,33 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                     {topups.slice().sort((a, b) => b.date.localeCompare(a.date)).map((t) => {
                       const isEdit = editTopupId === t.id;
                       if (isEdit) return (
-                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                           <td style={{ padding: "5px 6px" }}><input type="date" value={editTopupForm.date} onChange={(e) => setEditTopupForm({ ...editTopupForm, date: e.target.value })} style={iStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input value={editTopupForm.note} onChange={(e) => setEditTopupForm({ ...editTopupForm, note: e.target.value })} style={iStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editTopupForm.amount} onChange={(e) => setEditTopupForm({ ...editTopupForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                           <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditTopup} style={{ background: "#34d399", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
-                            <button onClick={() => setEditTopupId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditTopup} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: 600, marginRight: 4 }}>✓</button>
+                            <button onClick={() => setEditTopupId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
                       );
                       return (
-                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                        <tr key={t.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                           <td style={{ padding: "7px 8px" }}>{t.date}</td>
-                          <td style={{ padding: "7px 8px", color: "rgba(255,255,255,0.45)" }}>{t.note || "—"}</td>
-                          <td style={{ padding: "7px 8px", textAlign: "right", color: "#60a5fa", fontWeight: 600 }}>{fmt(t.amount)}</td>
+                          <td style={{ padding: "7px 8px", color: "var(--muted)" }}>{t.note || "—"}</td>
+                          <td style={{ padding: "7px 8px", textAlign: "right", color: "var(--blue)", fontWeight: 600 }}>{fmt(t.amount)}</td>
                           <td style={{ padding: "7px 4px", whiteSpace: "nowrap" }}>
-                            <button onClick={() => { setEditTopupId(t.id); setEditTopupForm({ date: t.date, amount: t.amount, note: t.note || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                            <button onClick={() => deleteTopup(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                            <button onClick={() => { setEditTopupId(t.id); setEditTopupForm({ date: t.date, amount: t.amount, note: t.note || "" }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                            <button onClick={() => deleteTopup(t.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                   <tfoot>
-                    <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                      <td colSpan={2} style={{ padding: "6px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Total</td>
-                      <td style={{ padding: "6px 8px", textAlign: "right", color: "#60a5fa", fontWeight: 700 }}>{fmt(totalTopup)}</td>
+                    <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                      <td colSpan={2} style={{ padding: "6px 8px", fontSize: 11, color: "var(--muted)" }}>Total</td>
+                      <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--blue)", fontWeight: 700 }}>{fmt(totalTopup)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -2844,41 +3331,41 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
             </div>
 
             {/* Reported spending — split by type with month filter */}
-            <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
               {/* Header + filter */}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 10 }}>
-                <h3 style={{ fontSize: 12, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <h3 style={{ fontSize: 12, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Reported Spending ({holderExpenses.length} entries total)
                 </h3>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Filter by month:</label>
+                  <label style={{ fontSize: 11, color: "var(--muted)" }}>Filter by month:</label>
                   <input type="month" value={filterMonth} onChange={e => setFilterMonth(e.target.value)}
-                    style={{ fontSize: 12, padding: "4px 8px", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, background: "#1e2d3e", color: "#e2e8f0", fontFamily: "inherit" }} />
-                  {filterMonth && <button onClick={() => setFilterMonth("")} style={{ fontSize: 11, color: "rgba(255,255,255,0.25)", background: "transparent", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 3, padding: "3px 8px", cursor: "pointer" }}>Clear</button>}
+                    style={{ fontSize: 12, padding: "4px 8px", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 4, background: "var(--raised)", color: "var(--ink)", fontFamily: "inherit" }} />
+                  {filterMonth && <button onClick={() => setFilterMonth("")} style={{ fontSize: 11, color: "var(--faint)", background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 3, padding: "3px 8px", cursor: "pointer" }}>Clear</button>}
                 </div>
               </div>
 
               {holderExpenses.length === 0 ? (
-                <div style={{ background: "#0c1420", borderRadius: 6, padding: 16, fontSize: 12, color: "rgba(255,255,255,0.45)", lineHeight: 1.7 }}>
+                <div style={{ background: "var(--page)", borderRadius: 6, padding: 16, fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
                   <div style={{ marginBottom: 6 }}>No spending reported yet for {currentHolder.name}.</div>
                   <div>Spending is recorded when you import a monthly CSV or manually add an expense tagged to this holder.</div>
                 </div>
               ) : (
                 <>
                   {filtered.length === 0 && (
-                    <div style={{ fontSize: 12, color: "rgba(255,255,255,0.25)", padding: "10px 0" }}>No entries for this month.</div>
+                    <div style={{ fontSize: 12, color: "var(--faint)", padding: "10px 0" }}>No entries for this month.</div>
                   )}
 
                   {/* Section 1 — Trip Driver Costs */}
                   {driverExp.length > 0 && (
                     <div style={{ marginBottom: 20 }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#e2e8f0", textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid rgba(255,255,255,0.06)" }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink)", textTransform: "none", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid rgba(var(--ink-rgb),0.06)" }}>
                         Trip Driver Costs — Allowances &amp; Misc
                       </div>
                       <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                         <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                          <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                             {["DATE", "DESCRIPTION", "TRUCK", "AMOUNT"].map(h => (
                               <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                             ))}
@@ -2886,18 +3373,18 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                         </thead>
                         <tbody>
                           {driverExp.map(e => (
-                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                               <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                               <td style={{ padding: "6px 8px" }}>{e.description}</td>
-                              <td style={{ padding: "6px 8px", color: "#c8a86b", fontSize: 11 }}>{e.truck || "—"}</td>
-                              <td style={{ padding: "6px 8px", textAlign: "right", color: "#f87171" }}>{fmt(e.amount)}</td>
+                              <td style={{ padding: "6px 8px", color: "var(--gold)", fontSize: 11 }}>{e.truck || "—"}</td>
+                              <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--negative)" }}>{fmt(e.amount)}</td>
                             </tr>
                           ))}
                         </tbody>
                         <tfoot>
-                          <tr style={{ borderTop: "1px solid rgba(255,255,255,0.08)", background: "#1e2d3e" }}>
-                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)", fontWeight: 600 }}>Subtotal — Trip Costs</td>
-                            <td style={{ padding: "5px 8px", textAlign: "right", color: "#f87171", fontWeight: 700 }}>{fmt(driverTotal)}</td>
+                          <tr style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.08)", background: "var(--raised)" }}>
+                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "var(--muted)", fontWeight: 600 }}>Subtotal — Trip Costs</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right", color: "var(--negative)", fontWeight: 700 }}>{fmt(driverTotal)}</td>
                           </tr>
                         </tfoot>
                       </table>
@@ -2908,13 +3395,13 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                   {/* Section 2 — Pengeluaran Tambahan */}
                   {otherExp.length > 0 && (
                     <div style={{ marginBottom: 20 }}>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: "#c8a86b", textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid #A3915922" }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: "var(--gold)", textTransform: "none", letterSpacing: 1, marginBottom: 8, paddingBottom: 4, borderBottom: "2px solid #A3915922" }}>
                         Additional Expenses — Operational &amp; Misc
                       </div>
                       <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 320 }}>
                         <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                          <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                             {["DATE", "DESCRIPTION", "CATEGORY", "AMOUNT"].map(h => (
                               <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "5px 8px" }}>{h}</th>
                             ))}
@@ -2922,22 +3409,22 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                         </thead>
                         <tbody>
                           {otherExp.map(e => (
-                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                            <tr key={e.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                               <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>{e.date}</td>
                               <td style={{ padding: "6px 8px" }}>{e.description}</td>
                               <td style={{ padding: "6px 8px" }}>
-                                <span style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "rgba(255,255,255,0.45)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44`, fontSize: 10, padding: "2px 6px", borderRadius: 3 }}>
+                                <span style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44`, fontSize: 10, padding: "2px 6px", borderRadius: 3 }}>
                                   {e.category}
                                 </span>
                               </td>
-                              <td style={{ padding: "6px 8px", textAlign: "right", color: "#f87171" }}>{fmt(e.amount)}</td>
+                              <td style={{ padding: "6px 8px", textAlign: "right", color: "var(--negative)" }}>{fmt(e.amount)}</td>
                             </tr>
                           ))}
                         </tbody>
                         <tfoot>
-                          <tr style={{ borderTop: "1px solid rgba(255,255,255,0.08)", background: "#1e2d3e" }}>
-                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "rgba(255,255,255,0.45)", fontWeight: 600 }}>Subtotal — Pengeluaran Tambahan</td>
-                            <td style={{ padding: "5px 8px", textAlign: "right", color: "#f87171", fontWeight: 700 }}>{fmt(otherTotal)}</td>
+                          <tr style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.08)", background: "var(--raised)" }}>
+                            <td colSpan={3} style={{ padding: "5px 8px", fontSize: 11, color: "var(--muted)", fontWeight: 600 }}>Subtotal — Pengeluaran Tambahan</td>
+                            <td style={{ padding: "5px 8px", textAlign: "right", color: "var(--negative)", fontWeight: 700 }}>{fmt(otherTotal)}</td>
                           </tr>
                         </tfoot>
                       </table>
@@ -2948,11 +3435,11 @@ function PettyCash({ pettyHolders, setPettyHolders, pettyTopups, setPettyTopups,
                   {/* Grand total */}
                   {filtered.length > 0 && (
                     <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <div style={{ background: "#0d1e30", borderRadius: 6, padding: "10px 20px", display: "flex", gap: 32, alignItems: "center" }}>
-                        <span style={{ fontSize: 11, color: "rgba(255,255,255,0.6)", textTransform: "uppercase", letterSpacing: 1 }}>
+                      <div style={{ background: "var(--nav)", borderRadius: 6, padding: "10px 20px", display: "flex", gap: 32, alignItems: "center" }}>
+                        <span style={{ fontSize: 11, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>
                           {filterMonth ? `Total ${filterMonth}` : "Grand Total"}
                         </span>
-                        <span style={{ fontSize: 16, color: "#f87171", fontWeight: 700 }}>{fmt(filteredTotal)}</span>
+                        <span style={{ fontSize: 16, color: "var(--negative)", fontWeight: 700 }}>{fmt(filteredTotal)}</span>
                       </div>
                     </div>
                   )}
@@ -3019,7 +3506,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
   const getLoanStats = (loan) => {
     const payments = loanPayments.filter((p) => p.loanId === loan.id).sort((a, b) => a.date.localeCompare(b.date));
-    const totalPaid = payments.reduce((s, p) => s + p.amount, 0);
+    const totalPaid = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
     const dpPaid = loan.principal - (loan.vehicleValue || loan.principal);
     const financedAmount = loan.vehicleValue || loan.principal;
     const remaining = Math.max(0, financedAmount - totalPaid);
@@ -3117,32 +3604,32 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
     showToast("Truck & contract added!");
   };
 
-  const inputStyle = { background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", padding: "7px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
-  const editInputStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
+  const inputStyle = { background: "var(--raised)", border: "1px solid rgba(var(--ink-rgb),0.08)", color: "var(--ink)", padding: "7px 10px", borderRadius: 4, fontFamily: "inherit", fontSize: 12, width: "100%", outline: "none" };
+  const editInputStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "5px 8px", borderRadius: 3, fontFamily: "inherit", fontSize: 11, width: "100%" };
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>CAPITAL & FLEET</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Capital & Fleet</h2>
         {activeSection === "fleet" && (
-          <button onClick={() => setAddingTruck(!addingTruck)} style={{ background: addingTruck ? "rgba(255,255,255,0.25)" : "#c8a86b", color: addingTruck ? "rgba(255,255,255,0.45)" : "#162030", border: "none", padding: "9px 18px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+          <button onClick={() => setAddingTruck(!addingTruck)} style={{ background: addingTruck ? "var(--faint)" : "var(--gold)", color: addingTruck ? "var(--muted)" : "var(--panel)", border: "none", padding: "9px 18px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
             {addingTruck ? "✕ Cancel" : "+ Add Truck"}
           </button>
         )}
       </div>
 
       {/* Section tabs */}
-      <div style={{ display: "flex", gap: 0, marginBottom: 24, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+      <div style={{ display: "flex", gap: 0, marginBottom: 24, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
         {[
           { key: "fleet", label: "Fleet & Loans", sub: `${loans.length} truck${loans.length !== 1 ? "s" : ""}` },
           { key: "capital", label: "Capital Injections", sub: `${capital.length} entr${capital.length !== 1 ? "ies" : "y"}` },
         ].map((s) => (
           <button key={s.key} onClick={() => setActiveSection(s.key)} style={{
-            background: "transparent", border: "none", borderBottom: activeSection === s.key ? "2px solid #c8a86b" : "2px solid transparent",
-            color: activeSection === s.key ? "#c8a86b" : "rgba(255,255,255,0.45)", padding: "10px 20px", fontSize: 13, fontWeight: 600,
+            background: "transparent", border: "none", borderBottom: activeSection === s.key ? "2px solid var(--gold)" : "2px solid transparent",
+            color: activeSection === s.key ? "var(--gold)" : "var(--muted)", padding: "10px 20px", fontSize: 13, fontWeight: 600,
             cursor: "pointer", marginBottom: -1, fontFamily: "inherit",
           }}>
-            {s.label} <span style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginLeft: 6 }}>({s.sub})</span>
+            {s.label} <span style={{ fontSize: 11, color: "var(--muted)", marginLeft: 6 }}>({s.sub})</span>
           </button>
         ))}
       </div>
@@ -3151,55 +3638,55 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
         <div>
           {/* Capital summary */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14, marginBottom: 20 }}>
-            <div style={{ background: "#162030", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL OWNER CAPITAL</div>
-              <div style={{ fontSize: 18, color: "#34d399", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0))}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Owner Capital</div>
+              <div style={{ fontSize: 18, color: "var(--positive)", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OTHER LOANS RECEIVED</div>
-              <div style={{ fontSize: 18, color: "#60a5fa", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "loan").reduce((s, c) => s + c.amount, 0))}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(96,165,250,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Other Loans Received</div>
+              <div style={{ fontSize: 18, color: "var(--blue)", fontWeight: 600 }}>{fmt(capital.filter((c) => c.type === "loan").reduce((s, c) => s + (Number(c.amount) || 0), 0))}</div>
             </div>
-            <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL INJECTED</div>
-              <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 600 }}>{fmt(totalCapitalInjected)}</div>
+            <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 16 }}>
+              <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Injected</div>
+              <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 600 }}>{fmt(totalCapitalInjected)}</div>
             </div>
           </div>
 
           {/* Add capital form */}
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>Add Capital Entry</h3>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>Add Capital Entry</h3>
             <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-              <button onClick={() => setCapForm({ ...capForm, type: "capital" })} style={{ background: capForm.type === "capital" ? "#34d399" : "#1e2d3e", color: capForm.type === "capital" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${capForm.type === "capital" ? "#34d399" : "rgba(255,255,255,0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+              <button onClick={() => setCapForm({ ...capForm, type: "capital" })} style={{ background: capForm.type === "capital" ? "var(--positive)" : "var(--raised)", color: capForm.type === "capital" ? "#fff" : "var(--muted)", border: `1px solid ${capForm.type === "capital" ? "var(--positive)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                 💰 Owner Capital (Modal Sendiri)
               </button>
-              <button onClick={() => setCapForm({ ...capForm, type: "loan" })} style={{ background: capForm.type === "loan" ? "#60a5fa" : "#1e2d3e", color: capForm.type === "loan" ? "#fff" : "rgba(255,255,255,0.45)", border: `1px solid ${capForm.type === "loan" ? "#60a5fa" : "rgba(255,255,255,0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+              <button onClick={() => setCapForm({ ...capForm, type: "loan" })} style={{ background: capForm.type === "loan" ? "var(--blue)" : "var(--raised)", color: capForm.type === "loan" ? "#fff" : "var(--muted)", border: `1px solid ${capForm.type === "loan" ? "var(--blue)" : "rgba(var(--ink-rgb),0.12)"}`, padding: "7px 16px", borderRadius: 4, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                 🏦 Loan / Other Financing
               </button>
             </div>
-            <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.05)", borderRadius: 4, padding: 10, fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 14 }}>
+            <div style={{ background: "var(--page)", border: "1px solid rgba(var(--ink-rgb),0.05)", borderRadius: 4, padding: 10, fontSize: 11, color: "var(--muted)", marginBottom: 14 }}>
               {capForm.type === "capital" ? "Money you or other owners put into the business. Does not need to be repaid." : "Money from a bank or lender (not a truck installment). For truck loans, use the Fleet tab."}
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DATE</label><input type="date" value={capForm.date} onChange={(e) => setCapForm({ ...capForm, date: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>{capForm.type === "capital" ? "FROM (OWNER NAME) *" : "LENDER *"}</label><input placeholder={capForm.type === "capital" ? "e.g. Sintawati" : "e.g. Bank BCA"} value={capForm.source} onChange={(e) => setCapForm({ ...capForm, source: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>DESCRIPTION</label><input placeholder="e.g. Initial capital, working capital" value={capForm.description} onChange={(e) => setCapForm({ ...capForm, description: e.target.value })} /></div>
-              <div><label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="500000000" value={capForm.amount} onChange={(e) => setCapForm({ ...capForm, amount: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Date</label><input type="date" value={capForm.date} onChange={(e) => setCapForm({ ...capForm, date: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>{capForm.type === "capital" ? "FROM (OWNER NAME) *" : "LENDER *"}</label><input placeholder={capForm.type === "capital" ? "e.g. Sintawati" : "e.g. Bank BCA"} value={capForm.source} onChange={(e) => setCapForm({ ...capForm, source: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>Description</label><input placeholder="e.g. Initial capital, working capital" value={capForm.description} onChange={(e) => setCapForm({ ...capForm, description: e.target.value })} /></div>
+              <div><label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>AMOUNT (Rp) *</label><input type="number" placeholder="500000000" value={capForm.amount} onChange={(e) => setCapForm({ ...capForm, amount: e.target.value })} /></div>
             </div>
-            <button onClick={addCapital} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+            <button onClick={addCapital} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
               + Record {capForm.type === "capital" ? "Capital" : "Loan"}
             </button>
           </div>
 
           {/* Capital table */}
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-            <h3 style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 14, textTransform: "uppercase", letterSpacing: 1 }}>All Capital & Financing Entries ({capital.length})</h3>
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20 }}>
+            <h3 style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, textTransform: "none", letterSpacing: 1 }}>All Capital & Financing Entries ({capital.length})</h3>
             {capital.length === 0 ? (
-              <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 13, textAlign: "center", padding: 30 }}>No entries yet.</div>
+              <div style={{ color: "var(--muted)", fontSize: 13, textAlign: "center", padding: 30 }}>No entries yet.</div>
             ) : (
               <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 480 }}>
                 <thead>
-                  <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                  <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                     {["DATE", "TYPE", "FROM / LENDER", "DESCRIPTION", "AMOUNT", ""].map((h) => (
                       <th key={h} style={{ textAlign: h === "AMOUNT" ? "right" : "left", padding: "6px 8px" }}>{h}</th>
                     ))}
@@ -3208,9 +3695,9 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                 <tbody>
                   {[...capital].sort((a, b) => a.date.localeCompare(b.date)).map((c) => {
                     const isEditing = editCapId === c.id;
-                    const iStyle = { background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.4)", color: "#e2e8f0", padding: "4px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit", width: "100%" };
+                    const iStyle = { background: "var(--raised)", border: "1px solid rgba(200,168,107,0.4)", color: "var(--ink)", padding: "4px 6px", borderRadius: 3, fontSize: 11, fontFamily: "inherit", width: "100%" };
                     if (isEditing) return (
-                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
+                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
                         <td style={{ padding: "5px 6px" }}><input type="date" value={editCapForm.date} onChange={(e) => setEditCapForm({ ...editCapForm, date: e.target.value })} style={iStyle} /></td>
                         <td style={{ padding: "5px 6px" }}>
                           <select value={editCapForm.type} onChange={(e) => setEditCapForm({ ...editCapForm, type: e.target.value })} style={iStyle}>
@@ -3222,34 +3709,34 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                         <td style={{ padding: "5px 6px" }}><input value={editCapForm.description} onChange={(e) => setEditCapForm({ ...editCapForm, description: e.target.value })} style={iStyle} /></td>
                         <td style={{ padding: "5px 6px" }}><input type="number" value={editCapForm.amount} onChange={(e) => setEditCapForm({ ...editCapForm, amount: e.target.value })} style={{ ...iStyle, textAlign: "right" }} /></td>
                         <td style={{ padding: "5px 4px", whiteSpace: "nowrap" }}>
-                          <button onClick={saveEditCap} style={{ background: "#34d399", border: "none", color: "#fff", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
-                          <button onClick={() => setEditCapId(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>✕</button>
+                          <button onClick={saveEditCap} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", fontSize: 11, padding: "4px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer", fontWeight: 600 }}>✓</button>
+                          <button onClick={() => setEditCapId(null)} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>✕</button>
                         </td>
                       </tr>
                     );
                     return (
-                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                      <tr key={c.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
                         <td style={{ padding: "8px 8px" }}>{c.date}</td>
                         <td style={{ padding: "8px 8px" }}>
-                          <span className="tag" style={{ background: c.type === "capital" ? "rgba(52,211,153,0.1)" : "rgba(255,255,255,0.06)", color: c.type === "capital" ? "#34d399" : "#0d1e30", border: `1px solid ${c.type === "capital" ? "#4A643C44" : "#1B3F6044"}` }}>
+                          <span className="tag" style={{ background: c.type === "capital" ? "rgba(52,211,153,0.1)" : "rgba(var(--ink-rgb),0.06)", color: c.type === "capital" ? "var(--positive)" : "var(--nav)", border: `1px solid ${c.type === "capital" ? "#4A643C44" : "#1B3F6044"}` }}>
                             {c.type === "capital" ? "Capital" : "Loan"}
                           </span>
                         </td>
-                        <td style={{ padding: "8px 8px", color: "#c8a86b" }}>{c.source}</td>
-                        <td style={{ padding: "8px 8px", color: "rgba(255,255,255,0.45)" }}>{c.description}</td>
-                        <td style={{ padding: "8px 8px", textAlign: "right", color: c.type === "capital" ? "#34d399" : "#60a5fa", fontWeight: 600 }}>{fmt(c.amount)}</td>
+                        <td style={{ padding: "8px 8px", color: "var(--gold)" }}>{c.source}</td>
+                        <td style={{ padding: "8px 8px", color: "var(--muted)" }}>{c.description}</td>
+                        <td style={{ padding: "8px 8px", textAlign: "right", color: c.type === "capital" ? "var(--positive)" : "var(--blue)", fontWeight: 600 }}>{fmt(c.amount)}</td>
                         <td style={{ padding: "8px 4px", whiteSpace: "nowrap" }}>
-                          <button onClick={() => { setEditCapId(c.id); setEditCapForm({ ...c }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                          <button onClick={() => deleteCapital(c.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                          <button onClick={() => { setEditCapId(c.id); setEditCapForm({ ...c }); }} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "3px 8px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                          <button onClick={() => deleteCapital(c.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "3px 8px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
                 <tfoot>
-                  <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                    <td colSpan={4} style={{ padding: "8px 8px", fontSize: 12, color: "rgba(255,255,255,0.45)" }}>Total</td>
-                    <td style={{ padding: "8px 8px", textAlign: "right", color: "#c8a86b", fontWeight: 700, fontSize: 13 }}>{fmt(capital.reduce((s, c) => s + c.amount, 0))}</td>
+                  <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <td colSpan={4} style={{ padding: "8px 8px", fontSize: 12, color: "var(--muted)" }}>Total</td>
+                    <td style={{ padding: "8px 8px", textAlign: "right", color: "var(--gold)", fontWeight: 700, fontSize: 13 }}>{fmt(capital.reduce((s, c) => s + (Number(c.amount) || 0), 0))}</td>
                     <td></td>
                   </tr>
                 </tfoot>
@@ -3265,8 +3752,8 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
       {/* Add New Truck Form */}
       {addingTruck && (
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
-          <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 14, textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700 }}>New Truck & Contract</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+          <h3 style={{ fontSize: 12, color: "var(--gold)", marginBottom: 14, textTransform: "none", letterSpacing: 0.5, fontWeight: 700 }}>New Truck & Contract</h3>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
             {[
               ["PLATE NUMBER *", "nopol", "text", "e.g. B9674UEJ"],
@@ -3279,16 +3766,16 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
               ["LENDER / DEALER", "lender", "text", "e.g. Arthadina Langgeng"],
             ].map(([label, key, type, ph]) => (
               <div key={key}>
-                <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>{label}</label>
+                <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 4 }}>{label}</label>
                 <input type={type} placeholder={ph} value={newTruckForm[key]} onChange={(e) => setNewTruckForm({ ...newTruckForm, [key]: e.target.value })} style={inputStyle} />
               </div>
             ))}
             <div style={{ gridColumn: "1 / -1" }}>
-              <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>NOTES</label>
+              <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 4 }}>Notes</label>
               <input placeholder="Any additional notes about this truck or contract" value={newTruckForm.notes} onChange={(e) => setNewTruckForm({ ...newTruckForm, notes: e.target.value })} style={inputStyle} />
             </div>
           </div>
-          <button onClick={addTruck} style={{ marginTop: 14, background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+          <button onClick={addTruck} style={{ marginTop: 14, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
             + Add Truck & Contract
           </button>
         </div>
@@ -3296,25 +3783,25 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
       {/* Fleet Summary */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 24 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL TRUCKS</div>
-          <div style={{ fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{loans.length}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Trucks</div>
+          <div style={{ fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loans.length}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL FLEET VALUE</div>
-          <div style={{ fontSize: 16, color: "#34d399" }}>{fmt(loans.reduce((s, l) => s + (l.vehicleValue || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Fleet Value</div>
+          <div style={{ fontSize: 16, color: "var(--positive)" }}>{fmt(loans.reduce((s, l) => s + (l.vehicleValue || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL PAID SO FAR</div>
-          <div style={{ fontSize: 16, color: "#60a5fa" }}>{fmt(loanPayments.reduce((s, p) => s + p.amount, 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Total Paid So Far</div>
+          <div style={{ fontSize: 16, color: "var(--blue)" }}>{fmt(loanPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>MONTHLY OBLIGATIONS</div>
-          <div style={{ fontSize: 16, color: "#ec4899" }}>{fmt(loans.reduce((s, l) => s + (l.monthlyPayment || 0), 0))}</div>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Monthly Obligations</div>
+          <div style={{ fontSize: 16, color: "var(--pink)" }}>{fmt(loans.reduce((s, l) => s + (l.monthlyPayment || 0), 0))}</div>
         </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REMAINING BALANCE</div>
-          <div style={{ fontSize: 16, color: "#f87171" }}>{fmt(loans.reduce((s, l) => {
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 8, padding: 16 }}>
+          <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 4 }}>Remaining Balance</div>
+          <div style={{ fontSize: 16, color: "var(--negative)" }}>{fmt(loans.reduce((s, l) => {
             const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((a, p) => a + p.amount, 0);
             return s + Math.max(0, (l.vehicleValue || l.principal) - paid);
           }, 0))}</div>
@@ -3328,19 +3815,19 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
         const isEditingContract = editLoanId === loan.id;
 
         return (
-          <div key={loan.id} style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: 24, marginBottom: 20 }}>
+          <div key={loan.id} style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 10, padding: 24, marginBottom: 20 }}>
             {/* Truck Header */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 18 }}>
               <div>
-                <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
-                <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>Lender: <span style={{ color: "rgba(255,255,255,0.45)" }}>{loan.lender || "—"}</span></div>
+                <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{loan.purpose || asset?.name || "Truck"}</div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>Lender: <span style={{ color: "var(--muted)" }}>{loan.lender || "—"}</span></div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <span style={{ background: "rgba(52,211,153,0.1)", color: "#34d399", border: "1px solid rgba(52,211,153,0.25)", padding: "3px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600 }}>
+                <span style={{ background: "rgba(52,211,153,0.1)", color: "var(--positive)", border: "1px solid rgba(52,211,153,0.25)", padding: "3px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600 }}>
                   ACTIVE
                 </span>
                 {!isEditingContract && (
-                  <button onClick={() => startEditLoan(loan)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "4px 10px", borderRadius: 3, cursor: "pointer" }}>
+                  <button onClick={() => startEditLoan(loan)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "4px 10px", borderRadius: 3, cursor: "pointer" }}>
                     Edit Contract
                   </button>
                 )}
@@ -3349,15 +3836,15 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
             {/* Contract Details — view or edit mode */}
             {isEditingContract ? (
-              <div style={{ background: "#1e2d3e", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
-                <div style={{ fontSize: 12, color: "#c8a86b", marginBottom: 12, fontWeight: 600 }}>Editing Contract</div>
+              <div style={{ background: "var(--raised)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
+                <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 12, fontWeight: 600 }}>Editing Contract</div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
                   {[
                     ["Purpose / Name", "purpose"], ["Lender", "lender"], ["Vehicle Value (Rp)", "vehicleValue"],
                     ["Monthly Payment (Rp)", "monthlyPayment"], ["Term (Months)", "termMonths"], ["Start Date", "startDate"],
                   ].map(([label, key]) => (
                     <div key={key}>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>{label}</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>{label}</label>
                       <input
                         type={["vehicleValue","monthlyPayment","termMonths"].includes(key) ? "number" : key === "startDate" ? "date" : "text"}
                         value={editLoanForm[key] || ""}
@@ -3367,17 +3854,17 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                     </div>
                   ))}
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Notes</label>
+                    <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Notes</label>
                     <input value={editLoanForm.notes || ""} onChange={(e) => setEditLoanForm({ ...editLoanForm, notes: e.target.value })} style={editInputStyle} />
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                  <button onClick={saveEditLoan} style={{ background: "#34d399", border: "none", color: "#fff", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
-                  <button onClick={cancelEditLoan} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "7px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>Cancel</button>
+                  <button onClick={saveEditLoan} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "8px 18px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓ Save Contract</button>
+                  <button onClick={cancelEditLoan} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "7px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>Cancel</button>
                 </div>
               </div>
             ) : (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, marginBottom: 16, background: "#0c1420", borderRadius: 6, padding: 14 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, marginBottom: 16, background: "var(--page)", borderRadius: 6, padding: 14 }}>
                 {[
                   ["Vehicle Value", fmt(loan.vehicleValue || loan.principal)],
                   ["Monthly Payment", fmt(loan.monthlyPayment)],
@@ -3389,14 +3876,14 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                   ["Remaining", fmt(stats.remaining)],
                 ].map(([label, val]) => (
                   <div key={label}>
-                    <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>{label}</div>
-                    <div style={{ fontSize: 13, color: label === "Remaining" ? "#f87171" : label === "Total Paid" ? "#34d399" : "#e2e8f0" }}>{val}</div>
+                    <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>{label}</div>
+                    <div style={{ fontSize: 13, color: label === "Remaining" ? "var(--negative)" : label === "Total Paid" ? "var(--positive)" : "var(--ink)" }}>{val}</div>
                   </div>
                 ))}
                 {loan.notes && (
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>NOTES</div>
-                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{loan.notes}</div>
+                    <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 3 }}>Notes</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)" }}>{loan.notes}</div>
                   </div>
                 )}
               </div>
@@ -3404,24 +3891,24 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
             {/* Progress Bar */}
             <div style={{ marginBottom: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 6 }}>
-                <span style={{ color: "#34d399" }}>{stats.pct.toFixed(1)}% paid</span>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>
+                <span style={{ color: "var(--positive)" }}>{stats.pct.toFixed(1)}% paid</span>
                 <span>{fmt(stats.totalPaid)} / {fmt(loan.vehicleValue || loan.principal)}</span>
               </div>
-              <div style={{ background: "rgba(255,255,255,0.08)", borderRadius: 4, height: 10, overflow: "hidden" }}>
-                <div style={{ width: `${stats.pct}%`, background: stats.pct >= 100 ? "#34d399" : "#c8a86b", height: 10, borderRadius: 4, transition: "width .5s" }} />
+              <div style={{ background: "rgba(var(--ink-rgb),0.08)", borderRadius: 4, height: 10, overflow: "hidden" }}>
+                <div style={{ width: `${stats.pct}%`, background: stats.pct >= 100 ? "var(--positive)" : "var(--gold)", height: 10, borderRadius: 4, transition: "width .5s" }} />
               </div>
             </div>
 
             {/* Payment History */}
-            <div style={{ background: "#0c1420", borderRadius: 6, padding: 14 }}>
+            <div style={{ background: "var(--page)", borderRadius: 6, padding: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <div style={{ fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+                <div style={{ fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
                   Payment History ({stats.payments.length})
                 </div>
                 <button
                   onClick={() => { setAddPayLoanId(addPayLoanId === loan.id ? null : loan.id); setNewPay({ date: today(), amount: String(loan.monthlyPayment || ""), note: "" }); }}
-                  style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "5px 12px", borderRadius: 3, fontSize: 11, fontWeight: 700, cursor: "pointer" }}
                 >
                   + Add Payment
                 </button>
@@ -3429,36 +3916,36 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
 
               {/* Add payment inline form */}
               {addPayLoanId === loan.id && (
-                <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.2)", borderRadius: 4, padding: 12, marginBottom: 10 }}>
+                <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.2)", borderRadius: 4, padding: 12, marginBottom: 10 }}>
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr auto", gap: 8, alignItems: "end" }}>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>DATE</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Date</label>
                       <input type="date" value={newPay.date} onChange={(e) => setNewPay({ ...newPay, date: e.target.value })} style={editInputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>AMOUNT (Rp)</label>
                       <input type="number" value={newPay.amount} onChange={(e) => setNewPay({ ...newPay, amount: e.target.value })} style={editInputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>NOTE</label>
+                      <label style={{ fontSize: 10, color: "var(--muted)", display: "block", marginBottom: 3 }}>Note</label>
                       <input placeholder="e.g. Installment #2" value={newPay.note} onChange={(e) => setNewPay({ ...newPay, note: e.target.value })} style={editInputStyle} />
                     </div>
-                    <button onClick={() => addPayment(loan.id)} style={{ background: "#34d399", border: "none", color: "#fff", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
+                    <button onClick={() => addPayment(loan.id)} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "6px 14px", borderRadius: 3, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>✓</button>
                   </div>
                 </div>
               )}
 
               {stats.payments.length === 0 ? (
-                <div style={{ color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "10px 0" }}>No payments recorded yet.</div>
+                <div style={{ color: "var(--muted)", fontSize: 12, padding: "10px 0" }}>No payments recorded yet.</div>
               ) : (
                 <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 360 }}>
                   <thead>
-                    <tr style={{ color: "rgba(255,255,255,0.25)" }}>
+                    <tr style={{ color: "var(--faint)" }}>
                       <th style={{ textAlign: "left", padding: "5px 6px" }}>#</th>
-                      <th style={{ textAlign: "left", padding: "5px 6px" }}>DATE</th>
-                      <th style={{ textAlign: "left", padding: "5px 6px" }}>NOTE</th>
-                      <th style={{ textAlign: "right", padding: "5px 6px" }}>AMOUNT</th>
+                      <th style={{ textAlign: "left", padding: "5px 6px" }}>Date</th>
+                      <th style={{ textAlign: "left", padding: "5px 6px" }}>Note</th>
+                      <th style={{ textAlign: "right", padding: "5px 6px" }}>Amount</th>
                       <th style={{ padding: "5px 6px" }}></th>
                     </tr>
                   </thead>
@@ -3466,35 +3953,35 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
                     {stats.payments.map((p, idx) => {
                       const isEditingPay = editPayId === p.id;
                       if (isEditingPay) return (
-                        <tr key={p.id} style={{ borderTop: "1px solid rgba(255,255,255,0.05)", background: "#1e2d3e" }}>
-                          <td style={{ padding: "5px 6px", color: "rgba(255,255,255,0.45)" }}>{idx + 1}</td>
+                        <tr key={p.id} style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.05)", background: "var(--raised)" }}>
+                          <td style={{ padding: "5px 6px", color: "var(--muted)" }}>{idx + 1}</td>
                           <td style={{ padding: "5px 6px" }}><input type="date" value={editPayForm.date} onChange={(e) => setEditPayForm({ ...editPayForm, date: e.target.value })} style={{ ...editInputStyle, width: 130 }} /></td>
                           <td style={{ padding: "5px 6px" }}><input value={editPayForm.note} onChange={(e) => setEditPayForm({ ...editPayForm, note: e.target.value })} style={editInputStyle} /></td>
                           <td style={{ padding: "5px 6px" }}><input type="number" value={editPayForm.amount} onChange={(e) => setEditPayForm({ ...editPayForm, amount: e.target.value })} style={{ ...editInputStyle, textAlign: "right", width: 120 }} /></td>
                           <td style={{ padding: "5px 6px", whiteSpace: "nowrap" }}>
-                            <button onClick={saveEditPay} style={{ background: "#34d399", border: "none", color: "#fff", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
-                            <button onClick={cancelEditPay} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.45)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
+                            <button onClick={saveEditPay} style={{ background: "var(--positive)", border: "none", color: "var(--on-solid)", padding: "3px 8px", borderRadius: 3, fontSize: 11, cursor: "pointer", marginRight: 4 }}>✓</button>
+                            <button onClick={cancelEditPay} style={{ background: "transparent", border: "1px solid rgba(var(--ink-rgb),0.15)", color: "var(--muted)", padding: "2px 7px", borderRadius: 3, fontSize: 11, cursor: "pointer" }}>✕</button>
                           </td>
                         </tr>
                       );
                       return (
-                        <tr key={p.id} style={{ borderTop: "1px solid rgba(255,255,255,0.05)" }}>
-                          <td style={{ padding: "6px 6px", color: "rgba(255,255,255,0.45)" }}>{idx + 1}</td>
+                        <tr key={p.id} style={{ borderTop: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                          <td style={{ padding: "6px 6px", color: "var(--muted)" }}>{idx + 1}</td>
                           <td style={{ padding: "6px 6px" }}>{p.date}</td>
-                          <td style={{ padding: "6px 6px", color: "rgba(255,255,255,0.45)" }}>{p.note || "—"}</td>
-                          <td style={{ padding: "6px 6px", textAlign: "right", color: "#34d399", fontWeight: 600 }}>{fmt(p.amount)}</td>
+                          <td style={{ padding: "6px 6px", color: "var(--muted)" }}>{p.note || "—"}</td>
+                          <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--positive)", fontWeight: 600 }}>{fmt(p.amount)}</td>
                           <td style={{ padding: "6px 6px", whiteSpace: "nowrap" }}>
-                            <button onClick={() => startEditPay(p)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
-                            <button onClick={() => deletePay(p.id, loan.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
+                            <button onClick={() => startEditPay(p)} style={{ background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", fontSize: 11, padding: "2px 7px", borderRadius: 3, marginRight: 4, cursor: "pointer" }}>Edit</button>
+                            <button onClick={() => deletePay(p.id, loan.id)} style={{ background: "transparent", border: "1px solid rgba(248,113,113,0.3)", color: "var(--negative)", fontSize: 11, padding: "2px 7px", borderRadius: 3, cursor: "pointer" }}>Del</button>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                   <tfoot>
-                    <tr style={{ borderTop: "2px solid rgba(255,255,255,0.08)" }}>
-                      <td colSpan={3} style={{ padding: "6px 6px", fontSize: 11, color: "rgba(255,255,255,0.45)" }}>Total paid</td>
-                      <td style={{ padding: "6px 6px", textAlign: "right", color: "#34d399", fontWeight: 700 }}>{fmt(stats.totalPaid)}</td>
+                    <tr style={{ borderTop: "2px solid rgba(var(--ink-rgb),0.08)" }}>
+                      <td colSpan={3} style={{ padding: "6px 6px", fontSize: 11, color: "var(--muted)" }}>Total paid</td>
+                      <td style={{ padding: "6px 6px", textAlign: "right", color: "var(--positive)", fontWeight: 700 }}>{fmt(stats.totalPaid)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -3507,7 +3994,7 @@ function Fleet({ loans, setLoans, assets, setAssets, loanPayments, setLoanPaymen
       })}
 
       {loans.length === 0 && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "rgba(255,255,255,0.45)" }}>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 40, textAlign: "center", color: "var(--muted)" }}>
           <div style={{ fontSize: 32, marginBottom: 12 }}>🚚</div>
           <div style={{ fontSize: 14, marginBottom: 8 }}>No trucks added yet</div>
           <div style={{ fontSize: 12 }}>Click "+ Add Truck" to register your first truck and contract</div>
@@ -3527,13 +4014,12 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   const isMobile = useIsMobile();
   const [chartGranularity, setChartGranularity] = useState("monthly"); // weekly | monthly | quarterly | yearly
-  const [activeMetrics, setActiveMetrics] = useState(["gpPct", "netPct", "debtToAsset"]);
+  const [activeMetrics, setActiveMetrics] = useState(["gpPct", "netPct"]);
   const [activeAbsMetrics, setActiveAbsMetrics] = useState(["netRevenue", "grossProfitAbs"]);
 
   // ── Cumulative balance sheet figures (always all-time) ────────────────────
-  const totalDebt = totalLoanPrincipalRemaining;
-  const totalAssets = totalAssetsValue + Math.max(0, fKasBalance);
-  const totalEquity = totalCapitalInjected - totalDebt;
+  // Formal ratios require a reconciled balance sheet and principal/interest split.
+  const debtToAsset = null, debtToEquity = null, currentRatio = null;
 
   // ── Ratio computations (for selected period) ──────────────────────────────
   const gpPct       = fTotalRevenue > 0 ? (fGrossProfit / fTotalRevenue) * 100 : null;
@@ -3541,12 +4027,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
   const opPct       = fTotalRevenue > 0 ? ((fGrossProfit - fTruckOpsExpenses) / fTotalRevenue) * 100 : null;
   const cogs_pct    = fTotalRevenue > 0 ? (fTripCosts / fTotalRevenue) * 100 : null;
   const opex_pct    = fTotalRevenue > 0 ? ((fTruckOpsExpenses + fOverheadExpenses) / fTotalRevenue) * 100 : null;
-  const debtToAsset = totalAssets > 0 ? (totalDebt / totalAssets) * 100 : null;
-  const debtToEquity = totalEquity !== 0 ? (totalDebt / Math.abs(totalEquity)) * 100 : null;
-  const currentRatio = fTruckOpsExpenses + fOverheadExpenses > 0
-    ? fKasBalance / (fTruckOpsExpenses + fOverheadExpenses) : null;
-  const revenuePerTrip = trips.length > 0 ? fTotalRevenue / trips.filter(t => t.jual > 0).length : null;
-  const profitPerTrip  = trips.length > 0 ? fNetProfit / trips.filter(t => t.jual > 0).length : null;
+  const { revenuePerTrip, profitPerTrip } = perTripMetrics(fTotalRevenue, fNetProfit, trips);
 
   // ── Build time-series data from ALL trips + expenses ─────────────────────
   const buildTimeSeries = () => {
@@ -3554,17 +4035,19 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
     const getBucket = (dateStr) => {
       if (!dateStr) return null;
-      const d = new Date(dateStr);
+      const d = new Date(dateStr + "T00:00:00Z");
       if (isNaN(d)) return null;
       if (chartGranularity === "weekly") {
         // ISO week: year-W##
-        const jan1 = new Date(d.getFullYear(), 0, 1);
-        const week = Math.ceil(((d - jan1) / 86400000 + jan1.getDay() + 1) / 7);
-        return `${d.getFullYear()}-W${String(week).padStart(2, "0")}`;
+        const thursday = new Date(d);
+        thursday.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+        const jan1 = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 1));
+        const week = Math.ceil(((thursday - jan1) / 86400000 + 1) / 7);
+        return `${thursday.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
       }
-      if (chartGranularity === "monthly")   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
-      if (chartGranularity === "quarterly") return `${d.getFullYear()}-Q${Math.floor(d.getMonth()/3)+1}`;
-      if (chartGranularity === "yearly")    return `${d.getFullYear()}`;
+      if (chartGranularity === "monthly")   return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,"0")}`;
+      if (chartGranularity === "quarterly") return `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth()/3)+1}`;
+      if (chartGranularity === "yearly")    return `${d.getUTCFullYear()}`;
       return null;
     };
 
@@ -3576,13 +4059,13 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       buckets[bk].revenue  += t.jual  || 0;
       buckets[bk].cogs     += t.total || 0;
     }
-    // Expenses
-    for (const e of expenses) {
+    // Driver expenses mirror trip costs and must not be deducted twice.
+    for (const e of expenses.filter((x) => x.expenseType !== "driver")) {
       const bk = getBucket(e.date);
       if (!bk) continue;
       if (!buckets[bk]) buckets[bk] = { period: bk, revenue: 0, cogs: 0, truckOps: 0, overhead: 0 };
       if ((e.expenseType || "truck") === "truck") buckets[bk].truckOps += e.amount || 0;
-      else buckets[bk].overhead += e.amount || 0;
+      else if (e.expenseType === "overhead") buckets[bk].overhead += Number(e.amount) || 0;
     }
 
     return Object.values(buckets)
@@ -3597,10 +4080,10 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
           grossProfit: gp,
           operatingProfit: op,
           netProfit: net,
-          gpPct:        b.revenue > 0 ? +((gp / b.revenue) * 100).toFixed(1) : 0,
-          netPct:       b.revenue > 0 ? +((net / b.revenue) * 100).toFixed(1) : 0,
-          opPct:        b.revenue > 0 ? +((op / b.revenue) * 100).toFixed(1) : 0,
-          opexPct:      b.revenue > 0 ? +((total_exp / b.revenue) * 100).toFixed(1) : 0,
+          gpPct:        b.revenue > 0 ? +((gp / b.revenue) * 100).toFixed(1) : null,
+          netPct:       b.revenue > 0 ? +((net / b.revenue) * 100).toFixed(1) : null,
+          opPct:        b.revenue > 0 ? +((op / b.revenue) * 100).toFixed(1) : null,
+          opexPct:      b.revenue > 0 ? +((total_exp / b.revenue) * 100).toFixed(1) : null,
           // Absolute series for secondary Y-axis (in millions for readability)
           netRevenue:   +(b.revenue / 1000000).toFixed(2),
           grossProfitAbs: +(gp / 1000000).toFixed(2),
@@ -3612,15 +4095,15 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   // ── Metric config ─────────────────────────────────────────────────────────
   const METRIC_CONFIG = [
-    { key: "gpPct",    label: "Gross Profit %",    color: "#34d399", unit: "%", ideal: "> 30%",  good: v => v >= 30,  yAxisId: "left" },
-    { key: "opPct",    label: "Operating Margin %", color: "#60a5fa", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
-    { key: "netPct",   label: "Net Margin %",       color: "#a78bfa", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
-    { key: "opexPct",  label: "OpEx / Revenue %",   color: "#f59e0b", unit: "%", ideal: "< 50%",  good: v => v <= 50, yAxisId: "left" },
+    { key: "gpPct",    label: "Gross Profit %",    color: "var(--positive)", unit: "%", ideal: "> 30%",  good: v => v >= 30,  yAxisId: "left" },
+    { key: "opPct",    label: "Fleet Operating Margin %", color: "var(--blue)", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
+    { key: "netPct",   label: "Recorded Margin %",       color: "var(--purple)", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
+    { key: "opexPct",  label: "OpEx / Revenue %",   color: "var(--orange)", unit: "%", ideal: "< 50%",  good: v => v <= 50, yAxisId: "left" },
   ];
 
   const ABS_METRIC_CONFIG = [
-    { key: "netRevenue",     label: "Net Revenue (M)",    color: "#60a5fa", unit: "M" },
-    { key: "grossProfitAbs", label: "Gross Profit (M)",   color: "#34d399", unit: "M" },
+    { key: "netRevenue",     label: "Invoiced Revenue (M)",    color: "var(--blue)", unit: "M" },
+    { key: "grossProfitAbs", label: "Gross Profit (M)",   color: "var(--positive)", unit: "M" },
   ];
 
   const toggleAbsMetric = (key) => {
@@ -3636,37 +4119,37 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "> 30%",
       good: v => v >= 30,
-      color: "#34d399",
+      color: "var(--positive)",
       desc: "Revenue kept after paying drivers & direct trip costs",
       formula: "Gross Profit / Revenue",
     },
     {
-      label: "Operating Margin",
+      label: "Fleet Operating Margin",
       value: opPct,
       unit: "%",
       ideal: "> 20%",
       good: v => v >= 20,
-      color: "#60a5fa",
+      color: "var(--blue)",
       desc: "Profit after truck operating expenses",
       formula: "(GP − Truck Ops) / Revenue",
     },
     {
-      label: "Net Profit Margin",
+      label: "Recorded Profit Margin",
       value: netPct,
       unit: "%",
       ideal: "> 15%",
       good: v => v >= 15,
-      color: "#a78bfa",
-      desc: "What you actually keep after all costs",
-      formula: "Net Profit / Revenue",
+      color: "var(--purple)",
+      desc: "Recorded revenue less recorded trip, fleet and overhead costs",
+      formula: "Recorded Profit / Revenue",
     },
     {
-      label: "COGS %",
+      label: "Direct Trip Cost Ratio",
       value: cogs_pct,
       unit: "%",
       ideal: "< 60%",
       good: v => v <= 60,
-      color: "#ec4899",
+      color: "var(--pink)",
       desc: "Direct trip costs as % of revenue",
       formula: "Trip Costs / Revenue",
     },
@@ -3676,7 +4159,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "< 50%",
       good: v => v <= 50,
-      color: "#f87171",
+      color: "var(--negative)",
       desc: "How much of your assets are financed by debt",
       formula: "Total Debt / Total Assets",
       cumulative: true,
@@ -3687,20 +4170,20 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "%",
       ideal: "< 200%",
       good: v => v <= 200,
-      color: "#f59e0b",
+      color: "var(--orange)",
       desc: "Leverage — how much debt vs owner's equity",
       formula: "Total Debt / Equity",
       cumulative: true,
     },
     {
-      label: "Liquidity Ratio",
+      label: "Current Ratio",
       value: currentRatio,
       unit: "x",
       ideal: "> 1.5x",
       good: v => v >= 1.5,
       color: "#06b6d4",
-      desc: "Cash on hand vs monthly operating costs",
-      formula: "Cash Balance / Monthly OpEx",
+      desc: "Requires current assets and current liabilities",
+      formula: "Current Assets / Current Liabilities",
       cumulative: true,
     },
     {
@@ -3709,7 +4192,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "Rp",
       ideal: "maximise",
       good: () => true,
-      color: "#c8a86b",
+      color: "var(--gold)",
       desc: "Average invoiced amount per delivery",
       formula: "Total Revenue / # Trips",
     },
@@ -3719,14 +4202,14 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       unit: "Rp",
       ideal: "maximise",
       good: v => v > 0,
-      color: "#34d399",
-      desc: "Average net profit per delivery",
-      formula: "Net Profit / # Trips",
+      color: "var(--positive)",
+      desc: "Recorded profit per trip",
+      formula: "Recorded Profit / # Trips",
     },
   ];
 
   const fmtVal = (v, unit) => {
-    if (v === null || isNaN(v)) return "N/A";
+    if (v === null || !Number.isFinite(v)) return "N/A";
     if (unit === "Rp") return fmt(Math.round(v));
     if (unit === "x") return `${v.toFixed(2)}x`;
     return `${v.toFixed(1)}%`;
@@ -3738,16 +4221,16 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
     );
   };
 
-  const COLORS = { "#34d399": "#34d399", "#60a5fa": "#60a5fa", "#a78bfa": "#a78bfa", "#f59e0b": "#f59e0b" };
+  const COLORS = { "var(--positive)": "var(--positive)", "var(--blue)": "var(--blue)", "var(--purple)": "var(--purple)", "var(--orange)": "var(--orange)" };
 
   const CustomTooltip = ({ active, payload, label }) => {
     if (!active || !payload?.length) return null;
     return (
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: "10px 14px", fontSize: 11 }}>
-        <div style={{ color: "#c8a86b", fontWeight: 700, marginBottom: 6 }}>{label}</div>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 6, padding: "10px 14px", fontSize: 11 }}>
+        <div style={{ color: "var(--gold)", fontWeight: 700, marginBottom: 6 }}>{label}</div>
         {payload.map((p, i) => {
           const isAbs = ABS_METRIC_CONFIG.some(m => m.key === p.dataKey);
-          const displayVal = isAbs ? `${p.value?.toFixed(2)}M` : `${p.value?.toFixed(1)}%`;
+          const displayVal = p.value == null ? "N/A" : isAbs ? `${p.value?.toFixed(2)}M` : `${p.value?.toFixed(1)}%`;
           return (
             <div key={i} style={{ color: p.color, marginBottom: 2 }}>
               {p.name}: <strong>{displayVal}</strong>
@@ -3760,51 +4243,30 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   return (
     <div style={{ marginBottom: 24 }}>
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>
               Business Metrics
             </h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>Ratios for {periodLabel} · Balance sheet ratios always cumulative</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>Ratios for {periodLabel} · Management reporting basis</div>
           </div>
         </div>
 
-        {/* Ratio Cards Grid */}
-        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(auto-fit, minmax(200px, 1fr))", gap: 12, marginBottom: 24 }}>
-          {RATIO_CARDS.map((m) => {
-            const val = m.value;
-            const isGood = val !== null && !isNaN(val) && m.good(val);
-            const na = val === null || isNaN(val);
-            const statusColor = na ? "rgba(255,255,255,0.45)" : isGood ? "#34d399" : "#f87171";
-            return (
-              <div key={m.label} style={{ background: "#0c1420", border: `1px solid ${statusColor}33`, borderRadius: 8, padding: 16, position: "relative" }}>
-                {m.cumulative && (
-                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "rgba(255,255,255,0.45)", background: "#1e2d3e", padding: "1px 5px", borderRadius: 2 }}>ALL-TIME</div>
-                )}
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5 }}>{m.label}</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: statusColor, marginBottom: 4 }}>
-                  {na ? "—" : fmtVal(val, m.unit)}
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>Ideal: {m.ideal}</span>
-                  {!na && (
-                    <span style={{ fontSize: 10, background: statusColor + "22", color: statusColor, padding: "1px 6px", borderRadius: 3, fontWeight: 600 }}>
-                      {isGood ? "✓ Good" : "⚠ Review"}
-                    </span>
-                  )}
-                </div>
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 3 }}>{m.desc}</div>
-                <div style={{ fontSize: 9, color: "rgba(255,255,255,0.25)", fontFamily: "monospace" }}>{m.formula}</div>
-              </div>
-            );
-          })}
-        </div>
+        <h3 style={{marginBottom:10}}>Profitability & Efficiency</h3>
+        <div className="ratio-grid">{RATIO_CARDS.filter(m=>!m.cumulative).map(m=>{
+          const na=m.value===null||!Number.isFinite(m.value);
+          const isPerTrip=m.unit==="Rp";
+          const good=!na&&m.good(m.value);
+          const color=na?"var(--muted)":isPerTrip?"var(--ink)":good?"var(--positive)":"var(--negative)";
+          return <article className="editorial-kpi" key={m.label}><div className="editorial-caption">{m.label}</div><div className="editorial-number" style={{color}}>{na?"N/A":fmtVal(m.value,m.unit)}</div><div className="editorial-caption">{m.desc}</div><details className="metric-definition"><summary>Definition & Target</summary><div>{m.formula}</div><div>Management target: {m.ideal}{!na&&!isPerTrip?(good?" · Meets target":" · Review"):""}</div></details></article>;
+        })}</div>
+        <section className="financial-health"><h3>Financial Health</h3><p className="editorial-caption">Formal leverage and liquidity ratios require a reconciled balance sheet, current liabilities and verified loan principal. These indicators are not estimated from incomplete records.</p>{RATIO_CARDS.filter(m=>m.cumulative).map(m=><div className="editorial-line" key={m.label}><span>{m.label}</span><span className="editorial-caption">{m.formula}</span><strong>Unavailable</strong></div>)}</section>
 
         {/* Trend Chart */}
-        <div style={{ background: "#0c1420", borderRadius: 6, padding: 16 }}>
+        <div style={{ background: "var(--page)", borderRadius: 6, padding: 16 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-            <div style={{ fontSize: 12, color: "#c8a86b", fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>
+            <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>
               Margin Trends Over Time
             </div>
             <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
@@ -3812,9 +4274,9 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
               <div style={{ display: "flex", gap: 4 }}>
                 {["weekly", "monthly", "quarterly", "yearly"].map((g) => (
                   <button key={g} onClick={() => setChartGranularity(g)} style={{
-                    background: chartGranularity === g ? "#c8a86b" : "transparent",
-                    color: chartGranularity === g ? "#0c1420" : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${chartGranularity === g ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+                    background: chartGranularity === g ? "var(--gold)" : "transparent",
+                    color: chartGranularity === g ? "var(--page)" : "var(--muted)",
+                    border: `1px solid ${chartGranularity === g ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, fontWeight: 600, cursor: "pointer", textTransform: "capitalize",
                   }}>
                     {g === "weekly" ? "Wk" : g === "monthly" ? "Mo" : g === "quarterly" ? "Qtr" : "Yr"}
@@ -3825,20 +4287,20 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {METRIC_CONFIG.map((m) => (
                   <button key={m.key} onClick={() => toggleMetric(m.key)} style={{
-                    background: activeMetrics.includes(m.key) ? m.color + "22" : "transparent",
-                    color: activeMetrics.includes(m.key) ? m.color : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${activeMetrics.includes(m.key) ? m.color + "66" : "rgba(255,255,255,0.12)"}`,
+                    background: activeMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 13%, transparent)" : "transparent",
+                    color: activeMetrics.includes(m.key) ? m.color : "var(--muted)",
+                    border: `1px solid ${activeMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 40%, transparent)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: activeMetrics.includes(m.key) ? 600 : 400,
                   }}>
                     {m.label}
                   </button>
                 ))}
-                <span style={{ color: "rgba(255,255,255,0.2)", fontSize: 11, padding: "4px 2px" }}>|</span>
+                <span style={{ color: "rgba(var(--ink-rgb),0.2)", fontSize: 11, padding: "4px 2px" }}>|</span>
                 {ABS_METRIC_CONFIG.map((m) => (
                   <button key={m.key} onClick={() => toggleAbsMetric(m.key)} style={{
-                    background: activeAbsMetrics.includes(m.key) ? m.color + "22" : "transparent",
-                    color: activeAbsMetrics.includes(m.key) ? m.color : "rgba(255,255,255,0.45)",
-                    border: `1px solid ${activeAbsMetrics.includes(m.key) ? m.color + "66" : "rgba(255,255,255,0.12)"}`,
+                    background: activeAbsMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 13%, transparent)" : "transparent",
+                    color: activeAbsMetrics.includes(m.key) ? m.color : "var(--muted)",
+                    border: `1px solid ${activeAbsMetrics.includes(m.key) ? "color-mix(in srgb, " + m.color + " 40%, transparent)" : "rgba(var(--ink-rgb),0.12)"}`,
                     padding: "4px 10px", borderRadius: 3, fontSize: 11, cursor: "pointer", fontWeight: activeAbsMetrics.includes(m.key) ? 600 : 400,
                   }}>
                     {m.label}
@@ -3849,27 +4311,27 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
           </div>
 
           {timeSeries.length < 2 ? (
-            <div style={{ textAlign: "center", color: "rgba(255,255,255,0.45)", fontSize: 12, padding: "40px 0" }}>
+            <div style={{ textAlign: "center", color: "var(--muted)", fontSize: 12, padding: "40px 0" }}>
               Not enough data to draw a trend yet — import more months to see trends.
             </div>
           ) : (
             <>
               {activeAbsMetrics.length > 0 && (
-                <div style={{ fontSize: 10, color: "rgba(255,255,255,0.3)", marginBottom: 4, textAlign: "right" }}>
+                <div style={{ fontSize: 10, color: "var(--faint)", marginBottom: 4, textAlign: "right" }}>
                   Left axis: % · Right axis: millions (Rp)
                 </div>
               )}
               <ResponsiveContainer width="100%" height={280}>
                 <LineChart data={timeSeries} margin={{ top: 5, right: activeAbsMetrics.length > 0 ? 50 : 20, bottom: 5, left: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e2d3e" />
-                  <XAxis dataKey="period" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} />
-                  <YAxis yAxisId="left" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} unit="%" domain={["auto", "auto"]} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--raised)" />
+                  <XAxis dataKey="period" tick={{ fill: "var(--muted)", fontSize: 10 }} />
+                  <YAxis yAxisId="left" tick={{ fill: "var(--muted)", fontSize: 10 }} unit="%" domain={["auto", "auto"]} />
                   {activeAbsMetrics.length > 0 && (
-                    <YAxis yAxisId="right" orientation="right" tick={{ fill: "rgba(255,255,255,0.3)", fontSize: 10 }} unit="M" domain={["auto", "auto"]} />
+                    <YAxis yAxisId="right" orientation="right" tick={{ fill: "var(--faint)", fontSize: 10 }} unit="M" domain={["auto", "auto"]} />
                   )}
                   <Tooltip content={<CustomTooltip />} />
-                  <Legend wrapperStyle={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }} />
-                  <ReferenceLine yAxisId="left" y={0} stroke="rgba(255,255,255,0.25)" strokeDasharray="4 2" />
+                  <Legend wrapperStyle={{ fontSize: 11, color: "var(--muted)" }} />
+                  <ReferenceLine yAxisId="left" y={0} stroke="var(--faint)" strokeDasharray="4 2" />
                   {METRIC_CONFIG.filter(m => activeMetrics.includes(m.key)).map((m) => (
                     <Line
                       key={m.key}
@@ -3904,30 +4366,30 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
           {/* Revenue vs Cost bars */}
           <div style={{ marginTop: 24 }}>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Net Revenue vs Costs (Rp)</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>Invoiced Revenue vs Costs (Rp)</div>
             <ResponsiveContainer width="100%" height={200}>
               <BarChart data={timeSeries} margin={{ top: 0, right: 20, bottom: 0, left: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e2d3e" />
-                <XAxis dataKey="period" tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} />
-                <YAxis tick={{ fill: "rgba(255,255,255,0.45)", fontSize: 10 }} tickFormatter={(v) => v >= 1000000 ? `${(v/1000000).toFixed(1)}M` : `${(v/1000).toFixed(0)}K`} />
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--raised)" />
+                <XAxis dataKey="period" tick={{ fill: "var(--muted)", fontSize: 10 }} />
+                <YAxis tick={{ fill: "var(--muted)", fontSize: 10 }} tickFormatter={(v) => v >= 1000000 ? `${(v/1000000).toFixed(1)}M` : `${(v/1000).toFixed(0)}K`} />
                 <Tooltip
                   formatter={(v, name, props) => {
                     const row = props?.payload || {};
-                    if (name === "Net Revenue" && row.revenue > 0) {
+                    if (name === "Invoiced Revenue" && row.revenue > 0) {
                       const gm = ((row.grossProfit / row.revenue) * 100).toFixed(1);
                       return [`${fmt(v)} (Gross Margin: ${gm}%)`, name];
                     }
                     return [fmt(v), name];
                   }}
-                  contentStyle={{ background: "#0d1e30", border: "1px solid rgba(255,255,255,0.08)", fontSize: 11 }}
+                  contentStyle={{ background: "var(--nav)", border: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 11 }}
                 />
-                <Legend wrapperStyle={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }} />
-                <Bar dataKey="revenue"      name="Net Revenue"  fill="#34d399" radius={[3,3,0,0]} />
-                <Bar dataKey="grossProfit"  name="Gross Profit" fill="#60a5fa" radius={[3,3,0,0]} />
-                <Bar dataKey="cogs"         name="Trip Costs"   fill="#f87171" radius={[3,3,0,0]} />
-                <Bar dataKey="truckOps"     name="Truck Ops"    fill="#f59e0b" radius={[3,3,0,0]} />
-                <Bar dataKey="overhead"     name="Overhead"     fill="#ec4899" radius={[3,3,0,0]} />
-                <Bar dataKey="netProfit"    name="Net Profit"   fill="#a78bfa" radius={[3,3,0,0]} />
+                <Legend wrapperStyle={{ fontSize: 11, color: "var(--muted)" }} />
+                <Bar dataKey="revenue"      name="Invoiced Revenue"  fill="var(--positive)" radius={[3,3,0,0]} />
+                <Bar dataKey="grossProfit"  name="Gross Profit" fill="var(--blue)" radius={[3,3,0,0]} />
+                <Bar dataKey="cogs"         name="Trip Costs"   fill="var(--negative)" radius={[3,3,0,0]} />
+                <Bar dataKey="truckOps"     name="Truck Ops"    fill="var(--orange)" radius={[3,3,0,0]} />
+                <Bar dataKey="overhead"     name="Overhead"     fill="var(--pink)" radius={[3,3,0,0]} />
+                <Bar dataKey="netProfit"    name="Recorded Profit"   fill="var(--purple)" radius={[3,3,0,0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -3941,46 +4403,18 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, grossProfit, netProfit, totalRevenue, totalExpenses, truckOpsExpenses, overheadExpenses, tripCosts, totalCapitalInjected, totalLoansReceived, totalLoanPrincipalRemaining, totalLoanPaymentsMade, totalAssetsValue }) {
   const isMobile = useIsMobile();
   // ── Date range state ───────────────────────────────────────────────────────
-  const todayDate = new Date();
-  const firstDayThisMonth = new Date(todayDate.getFullYear(), todayDate.getMonth(), 1).toISOString().slice(0, 10);
-  const lastDayThisMonth = new Date(todayDate.getFullYear(), todayDate.getMonth() + 1, 0).toISOString().slice(0, 10);
-
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [preset, setPreset] = useState("all");
-
   const applyPreset = (key) => {
     setPreset(key);
-    const now = new Date();
-    let from = "", to = "";
-    if (key === "all") { from = ""; to = ""; }
-    else if (key === "thisMonth") {
-      from = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
-    }
-    else if (key === "lastMonth") {
-      from = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().slice(0, 10);
-    }
-    else if (key === "thisQuarter") {
-      const q = Math.floor(now.getMonth() / 3);
-      from = new Date(now.getFullYear(), q * 3, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), q * 3 + 3, 0).toISOString().slice(0, 10);
-    }
-    else if (key === "ytd") {
-      from = new Date(now.getFullYear(), 0, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), 11, 31).toISOString().slice(0, 10);
-    }
-    else if (key === "lastYear") {
-      from = new Date(now.getFullYear() - 1, 0, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear() - 1, 11, 31).toISOString().slice(0, 10);
-    }
-    setDateFrom(from);
-    setDateTo(to);
+    if (key === "custom") return;
+    const { from, to } = reportPeriodBounds(key);
+    setDateFrom(from); setDateTo(to);
   };
 
   const inRange = (dateStr) => {
-    if (!dateStr) return true;
+    if (!dateStr) return !dateFrom && !dateTo;
     if (dateFrom && dateStr < dateFrom) return false;
     if (dateTo && dateStr > dateTo) return false;
     return true;
@@ -3997,23 +4431,28 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   // ── Filtered aggregates ────────────────────────────────────────────────────
   const fTotalRevenue = fTrips.reduce((s, t) => s + t.jual, 0);
   const fTripCosts = fTrips.reduce((s, t) => s + t.total, 0);
-  const fGrossProfit = fTrips.reduce((s, t) => s + t.profit, 0);
-  const fTruckOpsExpenses = fExpenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + e.amount, 0);
-  const fOverheadExpenses = fExpenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + e.amount, 0);
+  const fGrossProfit = fTotalRevenue - fTripCosts;
+  const fTruckOpsExpenses = fExpenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const fOverheadExpenses = fExpenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const fTotalExpenses = fTruckOpsExpenses + fOverheadExpenses;
   const fNetProfit = fGrossProfit - fTotalExpenses;
-  const fCapitalInjected = fCapital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0);
-  const fLoansReceived = fCapital.filter((c) => c.type === "loan").reduce((s, c) => s + c.amount, 0);
-  const fLoanPaymentsMade = fLoanPayments.reduce((s, p) => s + p.amount, 0);
+  const fCapitalInjected = fCapital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  const fLoansReceived = fCapital.filter((c) => c.type === "loan").reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  const fLoanPaymentsMade = fLoanPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const fAssetsValue = fAssets.reduce((s, a) => s + (a.purchasePrice || 0), 0);
-  const fKasIn = fKas.filter((k) => k.type === "in").reduce((s, k) => s + k.amount, 0);
-  const fKasOut = fKas.filter((k) => k.type === "out").reduce((s, k) => s + k.amount, 0);
+  const fKasIn = fKas.filter((k) => k.type === "in").reduce((s, k) => s + (Number(k.amount) || 0), 0);
+  const fKasOut = fKas.filter((k) => k.type === "out").reduce((s, k) => s + (Number(k.amount) || 0), 0);
   const fKasBalance = fKasIn - fKasOut;
+  const cashSummary = recordedCashSummary(kas, dateFrom, dateTo);
+  const asOf = dateTo || today();
+  const position = recordedPosition(assets, capital, loans, loanPayments, kas, asOf);
+  const managementNote = "Management figures only; depreciation, accruals, tax, prepayments and interest are not independently reconciled.";
+  const unclassified = fExpenses.filter(e => !["truck","overhead","driver"].includes(e.expenseType || "truck"));
 
   const fTruckExpByCategory = {};
-  for (const e of fExpenses.filter((x) => (x.expenseType || "truck") === "truck")) fTruckExpByCategory[e.category] = (fTruckExpByCategory[e.category] || 0) + e.amount;
+  for (const e of fExpenses.filter((x) => (x.expenseType || "truck") === "truck")) fTruckExpByCategory[e.category] = (fTruckExpByCategory[e.category] || 0) + (Number(e.amount) || 0);
   const fOverheadExpByCategory = {};
-  for (const e of fExpenses.filter((x) => x.expenseType === "overhead")) fOverheadExpByCategory[e.category] = (fOverheadExpByCategory[e.category] || 0) + e.amount;
+  for (const e of fExpenses.filter((x) => x.expenseType === "overhead")) fOverheadExpByCategory[e.category] = (fOverheadExpByCategory[e.category] || 0) + (Number(e.amount) || 0);
 
   const periodLabel = (dateFrom || dateTo) ? `${dateFrom || "earliest"} to ${dateTo || "today"}` : "All time";
   const fileLabel = (dateFrom || dateTo) ? `${dateFrom || "all"}_to_${dateTo || "today"}` : "all_time";
@@ -4024,6 +4463,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     return [
       ["Kin Kin Trukindo, Ltd. — PROFIT & LOSS STATEMENT"],
       ["Period:", periodLabel],
+      ["Basis:", managementNote],
       ["Generated:", new Date().toLocaleDateString("en-US")],
       [],
       ["", "", "AMOUNT (IDR)"],
@@ -4043,14 +4483,14 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       ...Object.entries(fTruckExpByCategory).map(([cat, amt]) => [`  ${cat}`, "", amt]),
       ["TOTAL TRUCK OPS EXPENSES", "", fTruckOpsExpenses],
       [],
-      ["OPERATING PROFIT", "", operatingProfit],
+      ["Fleet Operating Profit", "", operatingProfit],
       [],
       ["OVERHEAD EXPENSES (SG&A)", "", ""],
       ...Object.entries(fOverheadExpByCategory).map(([cat, amt]) => [`  ${cat}`, "", amt]),
       ["TOTAL OVERHEAD EXPENSES", "", fOverheadExpenses],
       [],
-      ["NET PROFIT / (LOSS)", "", fNetProfit],
-      ["Net Margin %", "", fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"],
+      ["Recorded Profit / (Loss)", "", fNetProfit],
+      ["Recorded Margin %", "", fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"],
     ];
   };
 
@@ -4059,6 +4499,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     return [
       ["Kin Kin Trukindo, Ltd. — INCOME STATEMENT"],
       ["Period:", periodLabel],
+      ["Basis:", managementNote],
       ["Generated:", new Date().toLocaleDateString("en-US")],
       [],
       ["REVENUE DETAIL (from Trips)", "", "", "", ""],
@@ -4071,81 +4512,40 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       ["Less: Cost of Services", "", "", "", -fTripCosts],
       ["Gross Profit", "", "", "", fGrossProfit],
       ["Less: Truck Operating Expenses", "", "", "", -fTruckOpsExpenses],
-      ["Operating Profit", "", "", "", operatingProfit],
+      ["Fleet Operating Profit", "", "", "", operatingProfit],
       ["Less: Overhead Expenses", "", "", "", -fOverheadExpenses],
-      ["Net Profit", "", "", "", fNetProfit],
+      ["Recorded Profit", "", "", "", fNetProfit],
     ];
   };
 
-  const buildCashFlow = () => {
-    const netOperating = fTotalRevenue - fTripCosts - fTruckOpsExpenses - fOverheadExpenses;
-    const netInvesting = -fAssetsValue;
-    const netFinancing = fCapitalInjected + fLoansReceived - fLoanPaymentsMade;
-    return [
-      ["Kin Kin Trukindo, Ltd. — CASH FLOW STATEMENT (GAAP)"],
-      ["Period:", periodLabel],
-      ["Generated:", new Date().toLocaleDateString("en-US")],
-      [],
-      ["", "", "AMOUNT (IDR)"],
-      ["CASH FLOWS FROM OPERATING ACTIVITIES", "", ""],
-      ["  Cash received from customers", "", fTotalRevenue],
-      ["  Cash paid for trip costs", "", -fTripCosts],
-      ["  Cash paid for truck operating expenses", "", -fTruckOpsExpenses],
-      ["  Cash paid for overhead (SG&A)", "", -fOverheadExpenses],
-      ["NET CASH FROM OPERATIONS", "", netOperating],
-      [],
-      ["CASH FLOWS FROM INVESTING ACTIVITIES", "", ""],
-      ["  Purchase of trucks / equipment", "", -fAssetsValue],
-      ["NET CASH FROM INVESTING", "", netInvesting],
-      [],
-      ["CASH FLOWS FROM FINANCING ACTIVITIES", "", ""],
-      ["  Owner capital injection", "", fCapitalInjected],
-      ["  Loans received", "", fLoansReceived],
-      ["  Loan repayments (installments)", "", -fLoanPaymentsMade],
-      ["NET CASH FROM FINANCING", "", netFinancing],
-      [],
-      ["NET CHANGE IN CASH", "", netOperating + netInvesting + netFinancing],
-    ];
-  };
+  const buildCashFlow = () => [
+    ["Kin Kin Trukindo, Ltd. — RECORDED CASH MOVEMENTS"],
+    ["Period:", periodLabel],
+    ["Basis:", "Main cash ledger only; not a classified statutory cash flow statement. Internal transfers may be included. No inferred customer collections."],
+    ["Excluded invalid/undated cash rows:", cashSummary.excluded],
+    ["Opening recorded cash", "", cashSummary.opening],
+    ["Recorded cash inflows", "", cashSummary.inflows],
+    ["Recorded cash outflows", "", -cashSummary.outflows],
+    ["Net recorded movement", "", cashSummary.net],
+    ["Closing recorded cash", "", cashSummary.closing],
+    [],
+    ["DATE","DESCRIPTION","TYPE","AMOUNT (IDR)"],
+    ...fKas.map(k => [k.date,k.description,k.type,k.amount]),
+  ];
 
-  const buildBalanceSheet = () => {
-    // Simplified balance sheet
-    const totalAssetsAcrossAll = totalAssetsValue; // use ALL assets (B/S is cumulative)
-    const netCashAcrossAll = kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0);
-    const allCapital = capital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0);
-    const allLoanPrincipalRemaining = loans.reduce((s, l) => {
-      const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((sum, p) => sum + p.amount, 0);
-      return s + Math.max(0, l.principal - paid);
-    }, 0);
-    const totalAssetsBS = totalAssetsAcrossAll + netCashAcrossAll;
-    const retainedEarnings = totalAssetsBS - allCapital - allLoanPrincipalRemaining;
-
-    return [
-      ["Kin Kin Trukindo, Ltd. — BALANCE SHEET"],
-      ["As of:", dateTo || new Date().toISOString().slice(0, 10)],
-      ["Generated:", new Date().toLocaleDateString("en-US")],
-      ["Note: Balance Sheet shows cumulative position — date range applies to retained earnings calc"],
-      [],
-      ["", "", "AMOUNT (IDR)"],
-      ["ASSETS", "", ""],
-      ["  Current Assets", "", ""],
-      ["    Cash & Cash Equivalents", "", netCashAcrossAll],
-      ["  Fixed Assets", "", ""],
-      ["    Trucks & Equipment", "", totalAssetsAcrossAll],
-      ["TOTAL ASSETS", "", totalAssetsBS],
-      [],
-      ["LIABILITIES", "", ""],
-      ["  Long-term Loans (Principal Remaining)", "", allLoanPrincipalRemaining],
-      ["TOTAL LIABILITIES", "", allLoanPrincipalRemaining],
-      [],
-      ["EQUITY", "", ""],
-      ["  Owner Capital (Total Injected)", "", allCapital],
-      ["  Retained Earnings (Derived)", "", retainedEarnings],
-      ["TOTAL EQUITY", "", allCapital + retainedEarnings],
-      [],
-      ["TOTAL LIABILITIES + EQUITY", "", allLoanPrincipalRemaining + allCapital + retainedEarnings],
-    ];
-  };
+  const buildBalanceSheet = () => [
+    ["Kin Kin Trukindo, Ltd. — RECORDED FINANCIAL POSITION (PROVISIONAL)"],
+    ["As of:", asOf],
+    ["Basis:", "Recorded main cash and historical purchase cost only; not a complete balance sheet. Undated entries excluded from position."],
+    ["Cash ledger balance", "", position.cash],
+    ["Fleet historical purchase cost", "", position.fleetCost],
+    ["Recorded owner capital", "", position.ownerCapital],
+    ["Recorded original loan amounts (unverified)", "", position.loanRecorded],
+    ["Recorded loan installments (principal and interest not split)", "", position.loanInstallments],
+    ["Outstanding principal", "", "Unavailable — lender reconciliation required"],
+    ["Total assets, liabilities, equity and retained earnings", "", "Unavailable — complete reconciled accounts required"],
+    ["Current ratio and leverage ratios", "", "Unavailable"],
+  ];
 
   const buildTripLog = () => [
     ["Kin Kin Trukindo, Ltd. — TRIP LOG"],
@@ -4162,11 +4562,13 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     ["Period:", periodLabel],
     [],
     ["DATE", "TYPE", "CATEGORY", "DESCRIPTION", "TRUCK / VENDOR", "AMOUNT"],
-    ...fExpenses.map((e) => [e.date, e.expenseType === "overhead" ? "Overhead" : "Truck", e.category, e.description, e.expenseType === "overhead" ? (e.vendor || "") : (e.truck || ""), e.amount]),
+    ...fExpenses.map((e) => [e.date, e.expenseType === "driver" ? "Direct trip cost (mirror)" : e.expenseType === "overhead" ? "Overhead" : (e.expenseType || "truck") === "truck" ? "Truck" : "Unclassified", e.category, e.description, e.expenseType === "overhead" ? (e.vendor || "") : (e.truck || ""), e.amount]),
     [],
     ["SUBTOTAL — TRUCK OPS", "", "", "", "", fTruckOpsExpenses],
     ["SUBTOTAL — OVERHEAD", "", "", "", "", fOverheadExpenses],
-    ["TOTAL", "", "", "", "", fTotalExpenses],
+    ["SUBTOTAL — DIRECT TRIP COST MIRRORS (not added to P&L again)", "", "", "", "", fExpenses.filter(e => e.expenseType === "driver").reduce((n,e) => n+Number(e.amount || 0),0)],
+    ["TOTAL ALL EXPENSE LOG ROWS", "", "", "", "", fExpenses.reduce((n,e) => n+Number(e.amount || 0),0)],
+    ["TOTAL ADDITIONAL P&L EXPENSES", "", "", "", "", fTotalExpenses],
   ];
 
   // ── Preview + Download state ──────────────────────────────────────────────
@@ -4203,31 +4605,31 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     XLSX.writeFile(wb, `KinKin_Full_Reports_${fileLabel}.xlsx`);
   };
 
-  const Section = ({ title, rows, total, totalLabel = "TOTAL", color = "#34d399" }) => (
+  const Section = ({ title, rows, total, totalLabel = "TOTAL", color = "var(--positive)" }) => (
     <div style={{ marginBottom: 8 }}>
-      <div style={{ fontSize: 11, color: "#c8a86b", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)", paddingBottom: 4, fontWeight: 600 }}>{title}</div>
+      <div style={{ fontSize: 11, color: "var(--gold)", marginBottom: 6, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)", paddingBottom: 4, fontWeight: 600 }}>{title}</div>
       {rows.map(([label, amt], i) => (
-        <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: 13, color: "rgba(255,255,255,0.45)" }}>
+        <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: 13, color: "var(--muted)" }}>
           <span>{label}</span><span>{fmt(amt)}</span>
         </div>
       ))}
-      <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", fontSize: 13, fontWeight: 600, color, borderTop: "1px solid rgba(255,255,255,0.08)", marginTop: 4 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", fontSize: 13, fontWeight: 600, color, borderTop: "1px solid rgba(var(--ink-rgb),0.08)", marginTop: 4 }}>
         <span>{totalLabel}</span><span>{fmt(total)}</span>
       </div>
     </div>
   );
 
   const ReportCard = ({ title, description, buildFn, downloadFn }) => (
-    <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+    <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <div style={{ fontSize: 14, color: "#c8a86b", fontWeight: 700, fontFamily: "'Montserrat', sans-serif", marginBottom: 4 }}>{title}</div>
-        <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>{description}</div>
+        <div style={{ fontSize: 14, color: "var(--gold)", fontWeight: 700, fontFamily: "'Newsreader', Georgia, serif", marginBottom: 4 }}>{title}</div>
+        <div style={{ fontSize: 11, color: "var(--muted)" }}>{description}</div>
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
-        <button onClick={() => openPreview(title, "", "#c8a86b", buildFn, downloadFn)} style={{ flex: 1, background: "rgba(255,255,255,0.06)", color: "#e2e8f0", border: "1px solid rgba(255,255,255,0.12)", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
+        <button onClick={() => openPreview(title, "", "var(--gold)", buildFn, downloadFn)} style={{ flex: 1, background: "rgba(var(--ink-rgb),0.06)", color: "var(--ink)", border: "1px solid rgba(var(--ink-rgb),0.12)", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
           Preview
         </button>
-        <button onClick={downloadFn} style={{ flex: 1, background: "#c8a86b", color: "#0c1420", border: "none", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
+        <button onClick={downloadFn} style={{ flex: 1, background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "8px 12px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer" }}>
           Download
         </button>
       </div>
@@ -4238,27 +4640,28 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   const ReportPreviewModal = () => {
     if (!reportPreview) return null;
     const { title, icon, color, rows, downloadFn } = reportPreview;
+    const columnCount = rows.reduce((max,row)=>Math.max(max,row.length),5);
 
     // Determine if a row is a header/total row (empty value or string value in col 2)
     const isSectionHeader = (row) => row.length >= 1 && (row[1] === "" || row[1] == null) && row[2] == null && row[0] && typeof row[0] === "string" && !row[0].startsWith(" ");
-    const isTotalRow = (row) => typeof row[0] === "string" && (row[0].toUpperCase().startsWith("TOTAL") || row[0].toUpperCase().startsWith("NET ") || row[0].toUpperCase().startsWith("GROSS ") || row[0].toUpperCase().startsWith("OPERATING "));
+    const isTotalRow = (row) => typeof row[0] === "string" && (row[0].startsWith("Recorded Profit") || row[0].startsWith("Fleet Operating Profit") || row[0].toUpperCase().startsWith("TOTAL") || row[0].toUpperCase().startsWith("NET ") || row[0].toUpperCase().startsWith("GROSS ") || row[0].toUpperCase().startsWith("OPERATING "));
     const isEmpty = (row) => row.every((c) => c === "" || c == null);
 
     return (
       <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.88)", zIndex: 1200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
-        <div style={{ background: "#0c1420", border: `1px solid ${color}88`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
+        <div style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${color} 53%, transparent)`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
 
           {/* Modal header */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div>
-              <div style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 18, color: "#c8a86b", fontWeight: 700 }}>{title}</div>
-              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 2 }}>Period: {periodLabel}</div>
+              <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{title}</div>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Period: {periodLabel}</div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button onClick={downloadFn} style={{ background: "#c8a86b", color: "#0c1420", border: "none", padding: "9px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={downloadFn} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>
                 Download Excel
               </button>
-              <button onClick={() => setReportPreview(null)} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "8px 14px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setReportPreview(null)} style={{ background: "transparent", color: "var(--muted)", border: "1px solid rgba(var(--ink-rgb),0.08)", padding: "8px 14px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 ✕ Close
               </button>
             </div>
@@ -4269,7 +4672,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
               <tbody>
                 {rows.map((row, i) => {
-                  if (isEmpty(row)) return <tr key={i}><td colSpan={6} style={{ padding: "5px 0" }}></td></tr>;
+                  if (isEmpty(row)) return <tr key={i}><td colSpan={columnCount} style={{ padding: "5px 0" }}></td></tr>;
 
                   const isHeader = isSectionHeader(row);
                   const isTotal = isTotalRow(row);
@@ -4278,27 +4681,27 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
                   if (isTitle) return (
                     <tr key={i}>
-                      <td colSpan={6} style={{ padding: "6px 8px 14px", fontFamily: "'Montserrat', sans-serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
+                      <td colSpan={columnCount} style={{ padding: "6px 8px 14px", fontFamily: "'Newsreader', Georgia, serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
                     </tr>
                   );
 
                   if (isHeader) return (
                     <tr key={i}>
-                      <td colSpan={6} style={{ padding: "14px 8px 4px", fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                      <td colSpan={columnCount} style={{ padding: "14px 8px 4px", fontSize: 11, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5, borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
                         {row[0]}
                       </td>
                     </tr>
                   );
 
                   // Normal data row — up to 5 columns
-                  const cells = Array.from({ length: 5 }, (_, j) => row[j] ?? "");
+                  const cells = Array.from({ length: columnCount }, (_, j) => row[j] ?? "");
                   const hasAmount = cells.some((c, j) => j > 0 && typeof c === "number");
                   const lastNumIdx = cells.map((c) => typeof c === "number").lastIndexOf(true);
 
                   return (
                     <tr key={i} style={{
-                      borderBottom: isTotal ? "2px solid rgba(255,255,255,0.12)" : "1px solid rgba(255,255,255,0.05)",
-                      background: isTotal ? "#0c1420" : "transparent",
+                      borderBottom: isTotal ? "2px solid rgba(var(--ink-rgb),0.12)" : "1px solid rgba(var(--ink-rgb),0.05)",
+                      background: isTotal ? "var(--page)" : "transparent",
                     }}>
                       {cells.map((cell, j) => {
                         const isNum = typeof cell === "number";
@@ -4308,14 +4711,14 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
                             padding: isTotal ? "8px 8px" : "5px 8px",
                             textAlign: isNum ? "right" : "left",
                             color: isTotal && isAmtCol
-                              ? (cell < 0 ? "#f87171" : "#34d399")
+                              ? (cell < 0 ? "var(--negative)" : "var(--positive)")
                               : isNum
-                              ? (cell < 0 ? "#ef444499" : "rgba(255,255,255,0.45)")
-                              : isSubLabel && j === 0 ? "rgba(255,255,255,0.45)" : "#e2e8f0",
+                              ? (cell < 0 ? "#ef444499" : "var(--muted)")
+                              : isSubLabel && j === 0 ? "var(--muted)" : "var(--ink)",
                             fontWeight: isTotal ? 700 : 400,
                             fontSize: isTotal ? 13 : 12,
                             paddingLeft: isSubLabel && j === 0 ? 20 : undefined,
-                            fontFamily: isNum ? "'Inter', monospace" : "inherit",
+                            fontFamily: "inherit",
                           }}>
                             {isNum
                               ? cell < 0
@@ -4333,7 +4736,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           </div>
 
           {/* Footer */}
-          <div style={{ padding: "12px 24px", borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 11, color: "rgba(255,255,255,0.45)", display: "flex", justifyContent: "space-between" }}>
+          <div style={{ padding: "12px 24px", borderTop: "1px solid rgba(var(--ink-rgb),0.08)", fontSize: 11, color: "var(--muted)", display: "flex", justifyContent: "space-between" }}>
             <span>{rows.filter((r) => !r.every((c) => c === "" || c == null)).length} rows</span>
             <span>Generated {new Date().toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}</span>
           </div>
@@ -4350,12 +4753,13 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       {/* Report Preview Modal */}
       <ReportPreviewModal />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-        <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>FINANCIAL REPORTS</h2>
+        <h2 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 20, color: "var(--ink)", letterSpacing: 0.3, fontWeight: 700 }}>Financial Reports</h2>
       </div>
 
+      <p style={{ fontSize: 13, marginBottom: 16 }}>{managementNote} {unclassified.length > 0 && <strong>{unclassified.length} unclassified expense rows excluded from the management P&L.</strong>}</p>
       {/* Date Range Picker */}
-      <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
-        <div style={{ fontSize: 12, color: "#c8a86b", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Report Period</div>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 12, fontWeight: 600, textTransform: "none", letterSpacing: 0.5 }}>Report Period</div>
 
         <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
           {[
@@ -4368,9 +4772,9 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
             { key: "custom", label: "Custom" },
           ].map((p) => (
             <button key={p.key} onClick={() => applyPreset(p.key)} style={{
-              background: preset === p.key ? "#c8a86b" : "#1e2d3e",
-              color: preset === p.key ? "#0c1420" : "rgba(255,255,255,0.45)",
-              border: `1px solid ${preset === p.key ? "#c8a86b" : "rgba(255,255,255,0.12)"}`,
+              background: preset === p.key ? "var(--gold)" : "var(--raised)",
+              color: preset === p.key ? "var(--page)" : "var(--muted)",
+              border: `1px solid ${preset === p.key ? "var(--gold)" : "rgba(var(--ink-rgb),0.12)"}`,
               padding: "6px 12px", borderRadius: 4, fontSize: 11, fontWeight: 600
             }}>
               {p.label}
@@ -4380,49 +4784,28 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 2fr", gap: 12, alignItems: "end" }}>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>FROM DATE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>From Date</label>
             <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPreset("custom"); }} />
           </div>
           <div>
-            <label style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 4 }}>TO DATE</label>
+            <label style={{ fontSize: 11, color: "var(--muted)", display: "block", marginBottom: 4 }}>To Date</label>
             <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPreset("custom"); }} />
           </div>
-          <div style={{ background: "#0c1420", padding: 10, borderRadius: 4, fontSize: 11, color: "rgba(255,255,255,0.45)", gridColumn: isMobile ? "1 / -1" : "auto" }}>
-            <strong style={{ color: "#c8a86b" }}>Active period:</strong> {periodLabel}<br />
-            <span style={{ color: "rgba(255,255,255,0.45)" }}>{fTrips.length} trips · {fExpenses.length} expenses</span>
+          <div style={{ background: "var(--page)", padding: 10, borderRadius: 4, fontSize: 11, color: "var(--muted)", gridColumn: isMobile ? "1 / -1" : "auto" }}>
+            <strong style={{ color: "var(--gold)" }}>Active period:</strong> {periodLabel}<br />
+            <span style={{ color: "var(--muted)" }}>{fTrips.length} trips · {fExpenses.length} expenses</span>
           </div>
         </div>
       </div>
 
-      {/* KPI Summary for filtered period */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 24 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>REVENUE</div>
-          <div style={{ fontSize: 15, color: "#34d399" }}>{fmt(fTotalRevenue)}</div>
-        </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>GROSS PROFIT</div>
-          <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(fGrossProfit)}</div>
-        </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OPERATING PROFIT</div>
-          <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(operatingProfit)}</div>
-        </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>NET PROFIT</div>
-          <div style={{ fontSize: 15, color: fNetProfit >= 0 ? "#34d399" : "#f87171", fontWeight: 600 }}>{fmt(fNetProfit)}</div>
-        </div>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>NET MARGIN</div>
-          <div style={{ fontSize: 15, color: "#c8a86b" }}>{fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"}</div>
-        </div>
-      </div>
-
+      <h3>Financial Performance</h3>
+      <EditorialKpis items={[["Invoiced Revenue",fmt(fTotalRevenue),"var(--blue)"],["Trip Gross Profit",fmt(fGrossProfit),"var(--positive)"],["Fleet Operating Profit",fmt(operatingProfit),"var(--blue)"],["Recorded Profit",fmt(fNetProfit),fNetProfit>=0?"var(--positive)":"var(--negative)"],["Recorded Margin",fTotalRevenue>0?(fNetProfit/fTotalRevenue*100).toFixed(1)+"%":"N/A","var(--gold-text)"]]} />
+      <RevenueComposition revenue={fTotalRevenue} tripCosts={fTripCosts} truckOps={fTruckOpsExpenses} overhead={fOverheadExpenses} recordedProfit={fNetProfit} />
 
       {/* ── BUSINESS METRICS ────────────────────────────────────────────────── */}
       <BusinessMetrics
-        trips={trips}
-        expenses={expenses}
+        trips={fTrips}
+        expenses={fExpenses}
         kas={kas}
         loans={loans}
         loanPayments={loanPayments}
@@ -4442,22 +4825,22 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       />
 
       {/* Individual Report Download Cards */}
-      <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>Downloadable Reports</h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>All reports use the date range above</div>
+            <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 14, color: "var(--gold)", fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>Financial Statements & Logs</h3>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Period reports use the selected dates; financial position uses the end date.</div>
           </div>
-          <button onClick={downloadAll} style={{ background: "#c8a86b", color: "#0c1420", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
+          <button onClick={downloadAll} style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
             Download All as One File
           </button>
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
-          <ReportCard title="Profit & Loss" description="GAAP-structured P&L with revenue, COGS, expenses, net profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
+          <ReportCard title="Profit & Loss (Management)" description="Management P&L; recorded revenue and costs, not statutory profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
           <ReportCard title="Income Statement" description="Revenue detail from trips + summary income breakdown" buildFn={buildIncomeStatement} downloadFn={() => downloadSingle("Income_Statement", buildIncomeStatement, "Income Statement")} />
-          <ReportCard title="Cash Flow Statement" description="Operating, Investing & Financing activities" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
-          <ReportCard title="Balance Sheet" description="Assets, liabilities & equity snapshot" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
+          <ReportCard title="Cash Flow Statement (Provisional)" description="Actual main cash ledger movements; classification pending" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
+          <ReportCard title="Balance Sheet (Provisional)" description="Recorded position as of report end; reconciliation required" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
           <ReportCard title="Trip Log" description="Detailed trip-by-trip breakdown with all costs and invoice amounts" buildFn={buildTripLog} downloadFn={() => downloadSingle("Trip_Log", buildTripLog, "Trip Log")} />
           <ReportCard title="Expense Log" description="All truck & overhead expenses itemized by category" buildFn={buildExpenseLog} downloadFn={() => downloadSingle("Expense_Log", buildExpenseLog, "Expense Log")} />
         </div>
@@ -4465,37 +4848,35 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
       {/* Visual P&L Preview */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 20 }}>
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-          <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>PROFIT & LOSS PREVIEW</h3>
+        <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
+          <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 16, color: "var(--gold)", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>Profit & Loss Preview</h3>
           <Section title="Revenue" rows={[["Freight Revenue", fTotalRevenue]]} total={fTotalRevenue} totalLabel="GROSS REVENUE" />
-          <Section title="Cost of Services" rows={[["Driver Allowances", fTrips.reduce((s, t) => s + t.sangu, 0)], ["Misc Trip Costs", fTrips.reduce((s, t) => s + t.lainAmt, 0)]]} total={fTripCosts} totalLabel="TOTAL COGS" color="#f87171" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "#60a5fa", borderTop: "2px solid rgba(255,255,255,0.12)", marginTop: 8 }}>
-            <span>GROSS PROFIT</span><span>{fmt(fGrossProfit)}</span>
+          <Section title="Cost of Services" rows={[["Driver Allowances", fTrips.reduce((s, t) => s + t.sangu, 0)], ["Misc Trip Costs", fTrips.reduce((s, t) => s + t.lainAmt, 0)]]} total={fTripCosts} totalLabel="TOTAL COGS" color="var(--negative)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "var(--blue)", borderTop: "2px solid rgba(var(--ink-rgb),0.12)", marginTop: 8 }}>
+            <span>Gross Profit</span><span>{fmt(fGrossProfit)}</span>
           </div>
-          <Section title="Truck Operating Expenses" rows={Object.entries(fTruckExpByCategory).length ? Object.entries(fTruckExpByCategory) : [["No truck expenses", 0]]} total={fTruckOpsExpenses} totalLabel="TOTAL TRUCK OPS" color="#c8a86b" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "#60a5fa", borderTop: "1px solid rgba(255,255,255,0.12)", marginTop: 8 }}>
-            <span>OPERATING PROFIT</span><span>{fmt(operatingProfit)}</span>
+          <Section title="Truck Operating Expenses" rows={Object.entries(fTruckExpByCategory).length ? Object.entries(fTruckExpByCategory) : [["No truck expenses", 0]]} total={fTruckOpsExpenses} totalLabel="TOTAL TRUCK OPS" color="var(--gold)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "var(--blue)", borderTop: "1px solid rgba(var(--ink-rgb),0.12)", marginTop: 8 }}>
+            <span>Fleet Operating Profit</span><span>{fmt(operatingProfit)}</span>
           </div>
-          <Section title="Overhead (SG&A)" rows={Object.entries(fOverheadExpByCategory).length ? Object.entries(fOverheadExpByCategory) : [["No overhead", 0]]} total={fOverheadExpenses} totalLabel="TOTAL OVERHEAD" color="rgba(255,255,255,0.45)" />
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 16, fontWeight: 700, color: fNetProfit >= 0 ? "#34d399" : "#f87171", borderTop: "2px solid rgba(200,168,107,0.35)", marginTop: 8 }}>
-            <span>NET PROFIT / (LOSS)</span><span>{fmt(fNetProfit)}</span>
+          <Section title="Overhead (SG&A)" rows={Object.entries(fOverheadExpByCategory).length ? Object.entries(fOverheadExpByCategory) : [["No overhead", 0]]} total={fOverheadExpenses} totalLabel="TOTAL OVERHEAD" color="var(--muted)" />
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 16, fontWeight: 700, color: fNetProfit >= 0 ? "var(--positive)" : "var(--negative)", borderTop: "2px solid rgba(200,168,107,0.35)", marginTop: 8 }}>
+            <span>Recorded Profit / (Loss)</span><span>{fmt(fNetProfit)}</span>
           </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>CASH FLOW PREVIEW</h3>
-            <Section title="Operating Activities" rows={[["Revenue collected", fTotalRevenue], ["Trip costs paid", -fTripCosts], ["Truck ops paid", -fTruckOpsExpenses], ["Overhead paid", -fOverheadExpenses]]} total={fTotalRevenue - fTripCosts - fTruckOpsExpenses - fOverheadExpenses} totalLabel="NET OPERATING" color="#60a5fa" />
-            <Section title="Investing Activities" rows={[["Asset purchases", -fAssetsValue]]} total={-fAssetsValue} totalLabel="NET INVESTING" color="#c8a86b" />
-            <Section title="Financing Activities" rows={[["Capital injection", fCapitalInjected], ["Loans received", fLoansReceived], ["Loan repayments", -fLoanPaymentsMade]]} total={fCapitalInjected + fLoansReceived - fLoanPaymentsMade} totalLabel="NET FINANCING" color="#ec4899" />
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
+            <h3>Recorded Cash Movements</h3>
+            <p style={{ fontSize: 12, margin: "8px 0" }}>Main cash ledger only; internal transfers may be included. Not a classified cash flow statement.</p>
+            <Section title="Cash Ledger" rows={[["Opening Recorded Cash", cashSummary.opening], ["Inflows", cashSummary.inflows], ["Outflows", -cashSummary.outflows], ["Net Movement", cashSummary.net]]} total={cashSummary.closing} totalLabel="Closing Recorded Cash" />
+            {cashSummary.excluded > 0 && <p role="alert">{cashSummary.excluded} invalid or undated cash entries excluded.</p>}
           </div>
-
-          <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>BALANCE SHEET SNAPSHOT</h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Cumulative position (not period-filtered)</div>
-            <Section title="Assets" rows={[["Cash", kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0)], ["Trucks & Equipment", totalAssetsValue]]} total={totalAssetsValue + kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0)} totalLabel="TOTAL ASSETS" color="#34d399" />
-            <Section title="Liabilities" rows={[["Loans Outstanding", totalLoanPrincipalRemaining]]} total={totalLoanPrincipalRemaining} totalLabel="TOTAL LIABILITIES" color="#f87171" />
-            <Section title="Equity" rows={[["Owner Capital", capital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0)]]} total={capital.filter((c) => c.type === "capital").reduce((s, c) => s + c.amount, 0)} totalLabel="TOTAL EQUITY" color="#60a5fa" />
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 24 }}>
+            <h3>Recorded Financial Position</h3>
+            <p style={{ fontSize: 12, margin: "8px 0" }}>As of {asOf} · provisional, not a complete balance sheet.</p>
+            {[["Main Cash",position.cash],["Fleet Purchase Cost",position.fleetCost],["Recorded Owner Capital",position.ownerCapital],["Original Recorded Loan Amounts",position.loanRecorded],["Recorded Installments",position.loanInstallments]].map(([label,amount]) => <div key={label} style={{display:"flex",justifyContent:"space-between",gap:12,padding:"8px 0",borderBottom:"1px solid rgba(var(--ink-rgb),0.08)"}}><span>{label}</span><strong>{fmt(amount)}</strong></div>)}
+            <p style={{ fontSize: 12, marginTop: 12 }}>Outstanding principal, net assets, retained earnings and equity are unavailable until loan, asset and accrual records are reconciled.</p>
           </div>
         </div>
       </div>
@@ -4504,7 +4885,52 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 }
 
 // ── SETTINGS ──────────────────────────────────────────────────────────────────
-function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, trips, pettyHolders, pettyTopups, loans, loanPayments, kasBalance, showToast, importLogs, undoImport, resetAll }) {
+function DashboardAccess() {
+  const [emails, setEmails] = useState([]);
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [message, setMessage] = useState("");
+  const [remove, setRemove] = useState(null);
+  async function refresh() {
+    const { data, error } = await supabase.rpc("kinkin_list_dashboard_access");
+    if (error) throw error;
+    setEmails(data || []); setLoaded(true);
+  }
+  useEffect(() => { refresh().catch(() => setMessage("Access settings could not be loaded. Check the connection and database migration, then retry.")); }, []);
+  async function save(address, allowed) {
+    setBusy(true); setMessage("");
+    try {
+      const { error } = await supabase.rpc("kinkin_set_dashboard_access", { p_email: address.trim().toLowerCase(), p_allowed: allowed });
+      if (error) throw error;
+      setEmail(""); setRemove(null);
+      await refresh();
+      setMessage(allowed ? "Email authorized. They can select ‘Email me a sign-in link’ on the login page. No invitation was sent." : "Dashboard access removed.");
+    } catch (error) { setMessage(error.message || "Could not update access. Please retry."); }
+    finally { setBusy(false); }
+  }
+  return <section style={{ background: "var(--panel)", border: "1px solid color-mix(in srgb, var(--gold) 33%, transparent)", borderRadius: 8, padding: 22, marginBottom: 20 }}>
+    <h3 style={{ marginTop: 0, color: "var(--gold)" }}>Dashboard Access</h3>
+    <p style={{ fontSize: 13, lineHeight: 1.6 }}>Authorize individual email addresses. Added users can view, edit, import, and delete accounting records. Only the owner can manage access.</p>
+    <form onSubmit={e => { e.preventDefault(); save(email, true); }}>
+      <label htmlFor="access-email">Email address</label>
+      <input id="access-email" type="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.com" style={authInput} />
+      <button style={authButton} disabled={busy || !loaded}>Add authorized email</button>
+    </form>
+    {!loaded && <button style={{ ...authButton, marginTop: 12 }} disabled={busy} onClick={() => { setBusy(true); refresh().catch(() => setMessage("Could not load access settings.")).finally(() => setBusy(false)); }}>Retry loading</button>}
+    <ul style={{ padding: 0, listStyle: "none" }}>{emails.map(entry => <li key={entry.email} style={{ padding: "14px 0", borderBottom: "1px solid var(--rule)", display: "flex", gap: 12, justifyContent: "space-between", flexWrap: "wrap" }}>
+      <div style={{ overflowWrap: "anywhere" }}>{entry.email}<small style={{ display: "block", opacity: .65, marginTop: 4 }}>{entry.role === "owner" ? "Owner · protected" : entry.status}</small></div>
+      {entry.role !== "owner" && <button style={{ ...authButton, background: "#4b2430", color: "#fecaca" }} disabled={busy} onClick={() => setRemove(entry.email)}>Remove</button>}
+    </li>)}</ul>
+    {remove && <div role="alertdialog" aria-label="Remove dashboard access" style={{ padding: 16, border: "1px solid var(--negative)", borderRadius: 6 }}>
+      <p>Remove access for {remove}? Their next request to load or save records will be blocked.</p>
+      <button style={authButton} disabled={busy} onClick={() => save(remove, false)}>Remove access</button>{" "}<button style={authButton} disabled={busy} onClick={() => setRemove(null)}>Cancel</button>
+    </div>}
+    {message && <p role="status" style={{ fontSize: 13 }}>{message}</p>}
+  </section>;
+}
+
+function Settings({ isOwner, activityLog, kas, expenses, trips, pettyHolders, pettyTopups, loans, loanPayments, kasBalance, showToast, importLogs, undoImport, resetAll }) {
   const [curPwd, setCurPwd] = useState("");
   const [newPwd, setNewPwd] = useState("");
   const [confPwd, setConfPwd] = useState("");
@@ -4520,12 +4946,12 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
   const [resetPwd, setResetPwd] = useState("");
   const [resetErr, setResetErr] = useState("");
 
-  function handleChangePwd(e) {
+  async function handleChangePwd(e) {
     e.preventDefault();
-    if (curPwd !== appPassword) { setPwdErr("Current password is incorrect."); return; }
-    if (newPwd.length < 4) { setPwdErr("New password must be at least 4 characters."); return; }
+    if (newPwd.length < 12) { setPwdErr("New password must be at least 12 characters."); return; }
     if (newPwd !== confPwd) { setPwdErr("New passwords do not match."); return; }
-    setAppPassword(newPwd);
+    const { error } = await supabase.auth.updateUser({ password: newPwd, current_password: curPwd });
+    if (error) { setPwdErr(error.message); return; }
     setCurPwd(""); setNewPwd(""); setConfPwd(""); setPwdErr("");
     showToast("Password updated!");
   }
@@ -4564,8 +4990,8 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
       const activeHolders = pettyHolders.filter((h) => h.active);
       const pettyIssues = [];
       for (const h of activeHolders) {
-        const topups = pettyTopups.filter((t) => t.holderId === h.id).reduce((s, t) => s + t.amount, 0);
-        const spending = expenses.filter((e) => e.holderId === h.id).reduce((s, e) => s + e.amount, 0);
+        const topups = pettyTopups.filter((t) => t.holderId === h.id).reduce((s, t) => s + (Number(t.amount) || 0), 0);
+        const spending = expenses.filter((e) => e.holderId === h.id).reduce((s, e) => s + (Number(e.amount) || 0), 0);
         if (topups - spending < 0) pettyIssues.push(`${h.name}: topups ${fmt(topups)}, spending ${fmt(spending)}, balance ${fmt(topups - spending)}`);
       }
       results.push({ label: "Petty Cash Reconciliation", status: pettyIssues.length === 0 ? "pass" : "warn", detail: pettyIssues.length === 0 ? "All active holders have non-negative balances." : pettyIssues });
@@ -4577,7 +5003,7 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
       // Check 7 — Loan overpayment
       const loanIssues = [];
       for (const loan of loans) {
-        const paid = loanPayments.filter((p) => p.loanId === loan.id).reduce((s, p) => s + p.amount, 0);
+        const paid = loanPayments.filter((p) => p.loanId === loan.id).reduce((s, p) => s + (Number(p.amount) || 0), 0);
         if (paid > loan.principal) loanIssues.push(`${loan.lender}: principal ${fmt(loan.principal)}, paid ${fmt(paid)}`);
       }
       results.push({ label: "Loan Overpayment", status: loanIssues.length === 0 ? "pass" : "fail", detail: loanIssues.length === 0 ? "No loans overpaid." : loanIssues });
@@ -4591,55 +5017,56 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
   const warned = auditResults ? auditResults.filter((r) => r.status === "warn").length : 0;
   const failed = auditResults ? auditResults.filter((r) => r.status === "fail").length : 0;
 
-  const card = { background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 16 };
-  const sectionTitle = { fontSize: 13, color: "#c8a86b", letterSpacing: 1, textTransform: "uppercase", fontWeight: 700, margin: "0 0 16px 0" };
-  const inputStyle = { width: "100%", padding: "8px 10px", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 5, fontSize: 13, outline: "none", boxSizing: "border-box", marginBottom: 10 };
+  const card = { background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, marginBottom: 16 };
+  const sectionTitle = { fontSize: 13, color: "var(--gold)", letterSpacing: 1, textTransform: "none", fontWeight: 700, margin: "0 0 16px 0" };
+  const inputStyle = { width: "100%", padding: "8px 10px", border: "1px solid rgba(var(--ink-rgb),0.12)", borderRadius: 5, fontSize: 13, outline: "none", boxSizing: "border-box", marginBottom: 10 };
 
   return (
     <div style={{ maxWidth: 640, margin: "0 auto" }}>
+      {isOwner && <DashboardAccess />}
       {/* Section A — Change Password */}
       <div style={card}>
         <h3 style={sectionTitle}>Change Password</h3>
         <form onSubmit={handleChangePwd}>
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Current Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>Current Password</label>
           <input type="password" value={curPwd} onChange={(e) => { setCurPwd(e.target.value); setPwdErr(""); }} style={inputStyle} autoComplete="current-password" />
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>New Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>New Password</label>
           <input type="password" value={newPwd} onChange={(e) => { setNewPwd(e.target.value); setPwdErr(""); }} style={inputStyle} autoComplete="new-password" />
-          <label style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", display: "block", marginBottom: 3 }}>Confirm New Password</label>
+          <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 3 }}>Confirm New Password</label>
           <input type="password" value={confPwd} onChange={(e) => { setConfPwd(e.target.value); setPwdErr(""); }} style={{ ...inputStyle, marginBottom: 4 }} autoComplete="new-password" />
-          {pwdErr && <div style={{ fontSize: 12, color: "#f87171", marginBottom: 10 }}>{pwdErr}</div>}
-          <button type="submit" style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Update Password</button>
+          {pwdErr && <div style={{ fontSize: 12, color: "var(--negative)", marginBottom: 10 }}>{pwdErr}</div>}
+          <button type="submit" style={{ background: "var(--gold)", color: "var(--on-accent)", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Update Password</button>
         </form>
       </div>
 
       {/* Section B — Activity Log */}
       <div style={card}>
-        <h3 style={sectionTitle}>Activity Log <span style={{ fontWeight: 400, fontSize: 11, color: "rgba(255,255,255,0.25)" }}>({activityLog ? activityLog.length : 0} entries)</span></h3>
+        <h3 style={sectionTitle}>Activity Log <span style={{ fontWeight: 400, fontSize: 11, color: "var(--faint)" }}>({activityLog ? activityLog.length : 0} entries)</span></h3>
         {(!activityLog || activityLog.length === 0) ? (
-          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>No activity recorded yet.</div>
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>No activity recorded yet.</div>
         ) : (
           <>
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
                 <thead>
-                  <tr style={{ color: "rgba(255,255,255,0.45)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>TIME</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>ACTION</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>TYPE</th>
-                    <th style={{ textAlign: "left", padding: "5px 8px" }}>DESCRIPTION</th>
+                  <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Time</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Action</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px", whiteSpace: "nowrap" }}>Type</th>
+                    <th style={{ textAlign: "left", padding: "5px 8px" }}>Description</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[...activityLog].slice(0, actPage).map((entry) => {
-                    const bc = entry.action === "add" ? "#34d399" : entry.action === "delete" ? "#f87171" : entry.action === "import" ? "#0d1e30" : entry.action === "undo" ? "#f59e0b" : entry.action === "migration" ? "rgba(255,255,255,0.45)" : "#f59e0b";
+                    const bc = entry.action === "add" ? "var(--positive)" : entry.action === "delete" ? "var(--negative)" : entry.action === "import" ? "var(--nav)" : entry.action === "undo" ? "var(--orange)" : entry.action === "migration" ? "var(--muted)" : "var(--orange)";
                     return (
-                      <tr key={entry.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                        <td style={{ padding: "6px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11, whiteSpace: "nowrap" }}>{new Date(entry.at).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" })}</td>
+                      <tr key={entry.id} style={{ borderBottom: "1px solid rgba(var(--ink-rgb),0.05)" }}>
+                        <td style={{ padding: "6px 8px", color: "var(--muted)", fontSize: 11, whiteSpace: "nowrap" }}>{new Date(entry.at).toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" })}</td>
                         <td style={{ padding: "6px 8px" }}>
-                          <span style={{ background: bc + "22", color: bc, border: `1px solid ${bc}44`, padding: "2px 7px", borderRadius: 3, fontSize: 11, fontWeight: 700, textTransform: "uppercase" }}>{entry.action}</span>
+                          <span style={{ background: "color-mix(in srgb, " + bc + " 13%, transparent)", color: bc, border: `1px solid color-mix(in srgb, ${bc} 27%, transparent)`, padding: "2px 7px", borderRadius: 3, fontSize: 11, fontWeight: 700, textTransform: "none" }}>{entry.action}</span>
                         </td>
-                        <td style={{ padding: "6px 8px", color: "rgba(255,255,255,0.45)", fontSize: 11 }}>{entry.type}</td>
-                        <td style={{ padding: "6px 8px", color: "#e2e8f0", fontSize: 12 }}>{entry.description}</td>
+                        <td style={{ padding: "6px 8px", color: "var(--muted)", fontSize: 11 }}>{entry.type}</td>
+                        <td style={{ padding: "6px 8px", color: "var(--ink)", fontSize: 12 }}>{entry.description}</td>
                       </tr>
                     );
                   })}
@@ -4647,7 +5074,7 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
               </table>
             </div>
             {activityLog.length > actPage && (
-              <button onClick={() => setActPage((p) => p + 25)} style={{ marginTop: 12, background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "#c8a86b", padding: "6px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
+              <button onClick={() => setActPage((p) => p + 25)} style={{ marginTop: 12, background: "transparent", border: "1px solid rgba(200,168,107,0.3)", color: "var(--gold)", padding: "6px 16px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
                 Load more ({activityLog.length - actPage} remaining)
               </button>
             )}
@@ -4658,33 +5085,33 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
       {/* Section C — Financial Audit */}
       <div style={card}>
         <h3 style={sectionTitle}>Financial Audit</h3>
-        <button onClick={runAudit} disabled={auditing} style={{ background: "#0d1e30", color: "#fff", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
+        <button onClick={runAudit} disabled={auditing} style={{ background: "var(--nav)", color: "var(--ink)", border: "none", padding: "9px 20px", borderRadius: 5, fontSize: 13, fontWeight: 700, cursor: auditing ? "not-allowed" : "pointer", opacity: auditing ? 0.7 : 1, marginBottom: auditResults ? 16 : 0 }}>
           {auditing ? "Running..." : "Run Audit"}
         </button>
         {auditResults && (
           <>
             <div style={{ marginBottom: 12, fontSize: 13 }}>
-              <span style={{ color: "#34d399", fontWeight: 700 }}>{passed} passed</span>
-              {warned > 0 && <span style={{ color: "#f59e0b", fontWeight: 700 }}> · {warned} warning{warned !== 1 ? "s" : ""}</span>}
-              {failed > 0 && <span style={{ color: "#f87171", fontWeight: 700 }}> · {failed} issue{failed !== 1 ? "s" : ""}</span>}
+              <span style={{ color: "var(--positive)", fontWeight: 700 }}>{passed} passed</span>
+              {warned > 0 && <span style={{ color: "var(--orange)", fontWeight: 700 }}> · {warned} warning{warned !== 1 ? "s" : ""}</span>}
+              {failed > 0 && <span style={{ color: "var(--negative)", fontWeight: 700 }}> · {failed} issue{failed !== 1 ? "s" : ""}</span>}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {auditResults.map((r, i) => {
-                const statusColor = r.status === "pass" ? "#34d399" : r.status === "warn" ? "#f59e0b" : "#f87171";
+                const statusColor = r.status === "pass" ? "var(--positive)" : r.status === "warn" ? "var(--orange)" : "var(--negative)";
                 const statusLabel = r.status === "pass" ? "PASS" : r.status === "warn" ? "WARN" : "FAIL";
                 const detailArr = Array.isArray(r.detail) ? r.detail : null;
                 return (
-                  <div key={i} style={{ border: `1px solid ${statusColor}44`, borderRadius: 6, padding: "12px 16px", background: statusColor + "08" }}>
+                  <div key={i} style={{ border: `1px solid color-mix(in srgb, ${statusColor} 27%, transparent)`, borderRadius: 6, padding: "12px 16px", background: "color-mix(in srgb, " + statusColor + " 3%, transparent)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: detailArr ? 8 : 2 }}>
-                      <span style={{ background: statusColor, color: "#fff", fontSize: 10, fontWeight: 800, letterSpacing: 1, padding: "2px 8px", borderRadius: 3, minWidth: 36, textAlign: "center" }}>{statusLabel}</span>
-                      <span style={{ fontSize: 13, color: "#e2e8f0", fontWeight: 600 }}>{r.label}</span>
+                      <span style={{ background: statusColor, color: "var(--on-solid)", fontSize: 10, fontWeight: 800, letterSpacing: 1, padding: "2px 8px", borderRadius: 3, minWidth: 36, textAlign: "center" }}>{statusLabel}</span>
+                      <span style={{ fontSize: 13, color: "var(--ink)", fontWeight: 600 }}>{r.label}</span>
                     </div>
                     {detailArr ? (
-                      <ul style={{ margin: "4px 0 0 46px", padding: 0, fontSize: 12, color: "rgba(255,255,255,0.45)", lineHeight: 1.6 }}>
+                      <ul style={{ margin: "4px 0 0 46px", padding: 0, fontSize: 12, color: "var(--muted)", lineHeight: 1.6 }}>
                         {detailArr.map((d, j) => <li key={j}>{d}</li>)}
                       </ul>
                     ) : (
-                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginLeft: 46 }}>{r.detail}</div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginLeft: 46 }}>{r.detail}</div>
                     )}
                   </div>
                 );
@@ -4695,46 +5122,46 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
       </div>
 
       {/* Section D — Import History */}
-      <div style={{ background:"#162030", border:"1px solid rgba(255,255,255,0.08)", borderRadius:8, overflow:"hidden", marginBottom:16 }}>
+      <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.08)", borderRadius:8, overflow:"hidden", marginBottom:16 }}>
         <div onClick={() => setImportHistoryOpen(o => !o)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"14px 20px", cursor:"pointer" }}>
-          <h3 style={{ fontSize:13, color:"#c8a86b", letterSpacing:1, textTransform:"uppercase", fontWeight:700, margin:0 }}>Import History</h3>
+          <h3 style={{ fontSize:13, color:"var(--gold)", letterSpacing:1, textTransform:"none", fontWeight:700, margin:0 }}>Import History</h3>
           <div style={{ display:"flex", alignItems:"center", gap:10 }}>
-            <span style={{ fontSize:11, background:"rgba(200,168,107,0.13)", color:"#c8a86b", border:"1px solid rgba(200,168,107,0.3)", padding:"2px 8px", borderRadius:3 }}>
+            <span style={{ fontSize:11, background:"rgba(200,168,107,0.13)", color:"var(--gold)", border:"1px solid rgba(200,168,107,0.3)", padding:"2px 8px", borderRadius:3 }}>
               {importLogs ? importLogs.length : 0} import{(!importLogs || importLogs.length !== 1) ? "s" : ""}
             </span>
-            <span style={{ fontSize:13, color:"#c8a86b" }}>{importHistoryOpen ? "▼" : "▶"}</span>
+            <span style={{ fontSize:13, color:"var(--gold)" }}>{importHistoryOpen ? "▼" : "▶"}</span>
           </div>
         </div>
         {importHistoryOpen && importLogs && importLogs.length > 0 && (
-          <div style={{ padding:"0 20px 20px", borderTop:"1px solid rgba(255,255,255,0.08)" }}>
+          <div style={{ padding:"0 20px 20px", borderTop:"1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div style={{ overflowX:"auto", marginTop:14 }}>
               <table style={{ width:"100%", fontSize:12, borderCollapse:"collapse", minWidth:540 }}>
                 <thead>
-                  <tr style={{ color:"rgba(255,255,255,0.45)", borderBottom:"1px solid rgba(255,255,255,0.08)" }}>
-                    <th style={{ textAlign:"left", padding:"6px 8px", whiteSpace:"nowrap" }}>IMPORTED AT</th>
-                    <th style={{ textAlign:"left", padding:"6px 8px" }}>PERIOD</th>
-                    <th style={{ textAlign:"left", padding:"6px 8px" }}>FILE</th>
-                    <th style={{ textAlign:"right", padding:"6px 8px" }}>TRIPS</th>
-                    <th style={{ textAlign:"right", padding:"6px 8px" }}>EXPENSES</th>
-                    <th style={{ textAlign:"center", padding:"6px 8px" }}>ACTION</th>
+                  <tr style={{ color:"var(--muted)", borderBottom:"1px solid rgba(var(--ink-rgb),0.08)" }}>
+                    <th style={{ textAlign:"left", padding:"6px 8px", whiteSpace:"nowrap" }}>Imported At</th>
+                    <th style={{ textAlign:"left", padding:"6px 8px" }}>Period</th>
+                    <th style={{ textAlign:"left", padding:"6px 8px" }}>File</th>
+                    <th style={{ textAlign:"right", padding:"6px 8px" }}>Trips</th>
+                    <th style={{ textAlign:"right", padding:"6px 8px" }}>Expenses</th>
+                    <th style={{ textAlign:"center", padding:"6px 8px" }}>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {importLogs.map(log => (
-                    <tr key={log.id} style={{ borderBottom:"1px solid rgba(255,255,255,0.05)" }}>
-                      <td style={{ padding:"8px", color:"rgba(255,255,255,0.45)", fontSize:11, whiteSpace:"nowrap" }}>
+                    <tr key={log.id} style={{ borderBottom:"1px solid rgba(var(--ink-rgb),0.05)" }}>
+                      <td style={{ padding:"8px", color:"var(--muted)", fontSize:11, whiteSpace:"nowrap" }}>
                         {new Date(log.importedAt).toLocaleString("en-US", { dateStyle:"short", timeStyle:"short" })}
                       </td>
-                      <td style={{ padding:"8px", color:"#c8a86b", fontWeight:600 }}>{log.monthYear}</td>
-                      <td style={{ padding:"8px", color:"rgba(255,255,255,0.45)", fontSize:11 }} title={log.fileName}>
+                      <td style={{ padding:"8px", color:"var(--gold)", fontWeight:600 }}>{log.monthYear}</td>
+                      <td style={{ padding:"8px", color:"var(--muted)", fontSize:11 }} title={log.fileName}>
                         {log.fileName.length > 28 ? log.fileName.slice(0,25)+"..." : log.fileName}
                       </td>
-                      <td style={{ padding:"8px", textAlign:"right", color:"#34d399" }}>{log.summary.tripCount}</td>
-                      <td style={{ padding:"8px", textAlign:"right", color:"#f59e0b" }}>{log.summary.expenseCount}</td>
+                      <td style={{ padding:"8px", textAlign:"right", color:"var(--positive)" }}>{log.summary.tripCount}</td>
+                      <td style={{ padding:"8px", textAlign:"right", color:"var(--orange)" }}>{log.summary.expenseCount}</td>
                       <td style={{ padding:"8px", textAlign:"center" }}>
                         <button
                           onClick={() => setUndoTarget(log.id)}
-                          style={{ background:"transparent", border:"1px solid rgba(248,113,113,0.4)", color:"#f87171", padding:"4px 10px", borderRadius:3, fontSize:11, cursor:"pointer" }}
+                          style={{ background:"transparent", border:"1px solid rgba(248,113,113,0.4)", color:"var(--negative)", padding:"4px 10px", borderRadius:3, fontSize:11, cursor:"pointer" }}
                         >Undo</button>
                       </td>
                     </tr>
@@ -4745,53 +5172,53 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
           </div>
         )}
         {importHistoryOpen && (!importLogs || importLogs.length === 0) && (
-          <div style={{ padding:"14px 20px", borderTop:"1px solid rgba(255,255,255,0.08)", fontSize:12, color:"rgba(255,255,255,0.45)" }}>No imports yet.</div>
+          <div style={{ padding:"14px 20px", borderTop:"1px solid rgba(var(--ink-rgb),0.08)", fontSize:12, color:"var(--muted)" }}>No imports yet.</div>
         )}
       </div>
 
       {/* Undo confirmation inline */}
       {undoTarget && (
         <div style={{ background:"rgba(248,113,113,0.08)", border:"1px solid rgba(248,113,113,0.3)", borderRadius:8, padding:16, marginBottom:16 }}>
-          <div style={{ fontSize:13, color:"#f87171", fontWeight:700, marginBottom:10 }}>Confirm undo import</div>
-          <input type="password" placeholder="Enter admin code" value={undoPwd} onChange={e => setUndoPwd(e.target.value)}
-            style={{ width:"100%", padding:"8px 10px", background:"#0f1c2a", border:`1px solid ${undoErr?"#f87171":"rgba(255,255,255,0.12)"}`, borderRadius:4, color:"#e2e8f0", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
-          {undoErr && <div style={{ fontSize:11, color:"#f87171", marginBottom:8 }}>{undoErr}</div>}
+          <div style={{ fontSize:13, color:"var(--negative)", fontWeight:700, marginBottom:10 }}>Confirm undo import</div>
+          <input type="text" placeholder="Type UNDO" value={undoPwd} onChange={e => setUndoPwd(e.target.value)}
+            style={{ width:"100%", padding:"8px 10px", background:"var(--input)", border:`1px solid ${undoErr?"var(--negative)":"rgba(var(--ink-rgb),0.12)"}`, borderRadius:4, color:"var(--ink)", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
+          {undoErr && <div style={{ fontSize:11, color:"var(--negative)", marginBottom:8 }}>{undoErr}</div>}
           <div style={{ display:"flex", gap:8 }}>
-            <button onClick={() => { setUndoTarget(null); setUndoPwd(""); setUndoErr(""); }} style={{ background:"transparent", border:"1px solid rgba(255,255,255,0.12)", color:"rgba(255,255,255,0.5)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
+            <button onClick={() => { setUndoTarget(null); setUndoPwd(""); setUndoErr(""); }} style={{ background:"transparent", border:"1px solid rgba(var(--ink-rgb),0.12)", color:"var(--muted)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
             <button onClick={() => {
-              if (undoPwd === appPassword) { undoImport(undoTarget); setUndoTarget(null); setUndoPwd(""); setUndoErr(""); showToast("Import undone!"); }
-              else setUndoErr("Incorrect code");
-            }} style={{ background:"#f87171", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Confirm Undo</button>
+              if (undoPwd === "UNDO") { undoImport(undoTarget); setUndoTarget(null); setUndoPwd(""); setUndoErr(""); showToast("Import undone!"); }
+              else setUndoErr("Type UNDO exactly");
+            }} style={{ background:"var(--negative)", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Confirm Undo</button>
           </div>
         </div>
       )}
 
       {/* Section E — Danger Zone */}
       <div style={{ borderTop:"2px solid rgba(248,113,113,0.2)", paddingTop:20 }}>
-        <div style={{ fontSize:11, color:"#f87171", fontWeight:700, textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Danger Zone</div>
+        <div style={{ fontSize:11, color:"var(--negative)", fontWeight:700, textTransform:"none", letterSpacing:1, marginBottom:12 }}>Danger Zone</div>
         <div style={{ background:"rgba(248,113,113,0.05)", border:"1px solid rgba(248,113,113,0.2)", borderRadius:8, padding:16, display:"flex", justifyContent:"space-between", alignItems:"center", flexWrap:"wrap", gap:12 }}>
           <div>
-            <div style={{ fontSize:13, color:"#e2e8f0", fontWeight:600 }}>Reset All Data</div>
-            <div style={{ fontSize:12, color:"rgba(255,255,255,0.45)", marginTop:4 }}>Permanently delete all trips, expenses, cash entries, loans, assets, capital, and import history.</div>
+            <div style={{ fontSize:13, color:"var(--ink)", fontWeight:600 }}>Reset All Data</div>
+            <div style={{ fontSize:12, color:"var(--muted)", marginTop:4 }}>Permanently delete all trips, expenses, cash entries, loans, assets, capital, and import history.</div>
           </div>
-          <button onClick={() => setShowReset(true)} style={{ background:"rgba(248,113,113,0.1)", border:"1px solid rgba(248,113,113,0.4)", color:"#f87171", padding:"10px 20px", borderRadius:6, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>
+          <button onClick={() => setShowReset(true)} style={{ background:"rgba(248,113,113,0.1)", border:"1px solid rgba(248,113,113,0.4)", color:"var(--negative)", padding:"10px 20px", borderRadius:6, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>
             Reset All Data
           </button>
         </div>
         {showReset && (
           <div style={{ background:"rgba(248,113,113,0.08)", border:"1px solid rgba(248,113,113,0.3)", borderRadius:8, padding:16, marginTop:12 }}>
-            <div style={{ fontSize:13, color:"#f87171", fontWeight:700, marginBottom:10 }}>Type admin code to confirm full reset</div>
-            <input type="password" placeholder="Admin code" value={resetPwd} onChange={e => setResetPwd(e.target.value)}
-              style={{ width:"100%", padding:"8px 10px", background:"#0f1c2a", border:`1px solid ${resetErr?"#f87171":"rgba(255,255,255,0.12)"}`, borderRadius:4, color:"#e2e8f0", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
-            {resetErr && <div style={{ fontSize:11, color:"#f87171", marginBottom:8 }}>{resetErr}</div>}
+            <div style={{ fontSize:13, color:"var(--negative)", fontWeight:700, marginBottom:10 }}>Type RESET to confirm full reset</div>
+            <input type="text" placeholder="Type RESET" value={resetPwd} onChange={e => setResetPwd(e.target.value)}
+              style={{ width:"100%", padding:"8px 10px", background:"var(--input)", border:`1px solid ${resetErr?"var(--negative)":"rgba(var(--ink-rgb),0.12)"}`, borderRadius:4, color:"var(--ink)", fontSize:12, boxSizing:"border-box", marginBottom:8, fontFamily:"inherit" }} />
+            {resetErr && <div style={{ fontSize:11, color:"var(--negative)", marginBottom:8 }}>{resetErr}</div>}
             <div style={{ display:"flex", gap:8 }}>
-              <button onClick={() => { setShowReset(false); setResetPwd(""); setResetErr(""); }} style={{ background:"transparent", border:"1px solid rgba(255,255,255,0.12)", color:"rgba(255,255,255,0.5)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
+              <button onClick={() => { setShowReset(false); setResetPwd(""); setResetErr(""); }} style={{ background:"transparent", border:"1px solid rgba(var(--ink-rgb),0.12)", color:"var(--muted)", padding:"7px 16px", borderRadius:4, fontSize:12, cursor:"pointer" }}>Cancel</button>
               <button onClick={() => {
-                if (resetPwd !== appPassword) { setResetErr("Incorrect code"); return; }
+                if (resetPwd !== "RESET") { setResetErr("Type RESET exactly"); return; }
                 resetAll();
                 showToast("All data has been reset.", "error");
                 setShowReset(false); setResetPwd(""); setResetErr("");
-              }} style={{ background:"#f87171", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Yes, Reset Everything</button>
+              }} style={{ background:"var(--negative)", border:"none", color:"#fff", padding:"7px 16px", borderRadius:4, fontSize:12, fontWeight:700, cursor:"pointer" }}>Yes, Reset Everything</button>
             </div>
           </div>
         )}
@@ -4800,100 +5227,206 @@ function Settings({ appPassword, setAppPassword, activityLog, kas, expenses, tri
   );
 }
 
-const APP_PASSWORD = "808880";
-
-// Module-level ref so LoginGate can always read the current runtime password
-// without needing prop threading through App → LoginGate.
-let _runtimePassword = APP_PASSWORD;
-
-function LoginGate({ onSuccess }) {
-  const [pwd, setPwd] = useState("");
-  const [err, setErr] = useState("");
-  const [focused, setFocused] = useState(false);
-
-  function submit(e) {
-    e.preventDefault();
-    if (pwd === _runtimePassword) {
-      setErr("");
-      onSuccess();
-    } else {
-      setErr("Invalid code");
-      setPwd("");
-    }
-  }
-
-  return (
-    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#0c1420", fontFamily: "'Inter', system-ui, -apple-system, sans-serif", padding: "24px" }}>
-      <form onSubmit={submit} style={{ width: "100%", maxWidth: "380px", display: "flex", flexDirection: "column", alignItems: "center", background: "#111e2e", borderRadius: 16, padding: "48px 36px 40px", boxShadow: "0 24px 64px rgba(0,0,0,0.5), 0 0 0 1px rgba(200,168,107,0.15)", border: "none" }}>
-        {/* Logo on white card */}
-        <div style={{ background: "#fff", borderRadius: 14, padding: "16px 20px", marginBottom: 32, boxShadow: "0 4px 20px rgba(0,0,0,0.3)" }}>
-          <img src="/logo-light.png" alt="Kin Kin Trukindo, Ltd." style={{ height: 88, width: "auto", objectFit: "contain", display: "block" }} />
-        </div>
-        {/* Brand name */}
-        <h1 style={{ margin: "0 0 4px 0", fontFamily: "'Montserrat', sans-serif", fontSize: 20, fontWeight: 800, letterSpacing: 1, color: "#e2e8f0", textAlign: "center" }}>
-          Kin Kin Trukindo
-        </h1>
-        <div style={{ fontSize: 10, fontWeight: 700, color: "#c8a86b", letterSpacing: 3, textTransform: "uppercase", marginBottom: 32 }}>
-          Freight &amp; Logistics
-        </div>
-        {/* Divider */}
-        <div style={{ width: "100%", height: 1, background: "rgba(255,255,255,0.07)", marginBottom: 24 }} />
-        <p style={{ margin: "0 0 14px 0", color: "rgba(255,255,255,0.35)", fontSize: 11, fontWeight: 600, letterSpacing: 2, textTransform: "uppercase", textAlign: "center" }}>
-          Authorization Required
-        </p>
-        <input
-          type="password"
-          value={pwd}
-          onChange={(e) => setPwd(e.target.value)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          autoFocus
-          placeholder="Enter code"
-          style={{
-            width: "100%",
-            padding: "13px 16px",
-            background: "#0c1420",
-            border: `1.5px solid ${focused ? "#c8a86b" : "rgba(255,255,255,0.1)"}`,
-            borderRadius: 8,
-            color: "#e2e8f0",
-            fontSize: 16,
-            textAlign: "center",
-            letterSpacing: 4,
-            outline: "none",
-            boxSizing: "border-box",
-            transition: "border-color 0.15s ease",
-            fontFamily: "monospace",
-          }}
-        />
-        {err && <div style={{ color: "#f87171", fontSize: 12, marginTop: 8, textAlign: "center", fontWeight: 600 }}>{err}</div>}
-        <button
-          type="submit"
-          style={{
-            width: "100%",
-            marginTop: 16,
-            padding: "13px",
-            background: "linear-gradient(135deg, #c8a86b 0%, #b8945a 100%)",
-            color: "#0c1420",
-            border: "none",
-            borderRadius: 8,
-            fontSize: 13,
-            fontWeight: 800,
-            letterSpacing: 2,
-            fontFamily: "'Montserrat', sans-serif",
-            cursor: "pointer",
-            textTransform: "uppercase",
-            boxShadow: "0 4px 16px rgba(200,168,107,0.3)",
-          }}
-        >
-          Authorize
-        </button>
-      </form>
-    </div>
-  );
+// Authentication grants access only after the database verifies owner membership.
+function AuthPanel({ children }) {
+  return <main className="kinkin-auth" style={{ minHeight: "100svh", boxSizing: "border-box", display: "grid", placeItems: "center", background: "var(--page)", color: "var(--ink)", colorScheme: "inherit", fontFamily: "Source Sans 3, sans-serif", padding: "24px 16px", textAlign: "left" }}>
+    <style>{`
+      .kinkin-auth h2 { color: var(--ink); font-family: Newsreader, Georgia, serif; font-size: 20px; font-weight: 700; line-height: 1.3; margin: 0 0 20px; text-align: center; }
+      .kinkin-auth form { display: grid; gap: 16px; }
+      .kinkin-auth form label { display: block; font-size: 13px; font-weight: 600; line-height: 1.5; }
+      .kinkin-auth form input { margin: 7px 0 0 !important; min-height: 46px; }
+      .kinkin-auth button { font-family: inherit; font-size: 14px; line-height: 1.4; min-height: 44px; box-sizing: border-box; }
+      .kinkin-auth form button { width: 100%; }
+      .kinkin-auth button:disabled { opacity: .6; cursor: not-allowed !important; }
+      .kinkin-auth :is(button, input, a):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 3px; }
+      .kinkin-auth [role="status"], .kinkin-auth [role="alert"] { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+    `}</style>
+    <section style={{ width: "100%", maxWidth: 420, boxSizing: "border-box", background: "var(--panel)", border: "1px solid color-mix(in srgb, var(--gold) 27%, transparent)", borderRadius: 16, padding: "clamp(20px, 5vw, 32px)", boxShadow: "0 16px 48px #0003" }}>
+      <div style={{display:"flex",justifyContent:"flex-end",marginBottom:12}}><AppearanceControl /></div><header style={{ textAlign: "center", marginBottom: 26 }}>
+        <img src="/logo-light.png" alt="Kin Kin Trukindo logo" style={{ display: "block", margin: "0 auto", width: 96, maxWidth: "100%", background: "white", padding: 8, borderRadius: 10, boxSizing: "border-box" }} />
+        <h1 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: "clamp(17px, 4.5vw, 23px)", fontWeight: 800, letterSpacing: 1, lineHeight: 1.3, margin: "16px 0 6px", color: "var(--gold)" }}>KIN KIN TRUKINDO</h1>
+        <p style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 13, fontWeight: 500, margin: 0, color: "var(--muted)" }}>Admin Dashboard</p>
+      </header>{children}
+      <div style={{ marginTop: 22, paddingTop: 18, borderTop: "1px solid var(--rule)", textAlign: "center" }}><CustomerWebsiteLink /></div>
+    </section>
+  </main>;
 }
+const authInput = { display: "block", width: "100%", boxSizing: "border-box", margin: "8px 0 18px", padding: 12, borderRadius: 6, border: "1px solid #536176", background: "var(--page)", color: "white", fontSize: 16 };
+const authButton = { padding: "12px 18px", background: "var(--gold)", color: "var(--on-accent)", border: 0, borderRadius: 6, cursor: "pointer", fontWeight: 700 };
+function LoginGate() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [message, setMessage] = useState(invalidAuthLink ? "This sign-in link is invalid or expired. Request a new password reset link." : "");
+  const [busy, setBusy] = useState(false);
+  const [reset, setReset] = useState(false);
+  async function emailLink() {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setMessage("Enter your email address first."); return; }
+    setBusy(true); setMessage("");
+    try {
+      const { error } = await supabase.auth.signInWithOtp({ email: email.trim().toLowerCase(), options: { emailRedirectTo: `${window.location.origin}/admin.html`, shouldCreateUser: true } });
+      if (error) throw error;
+      setMessage("Check your inbox for a sign-in link. Dashboard access requires owner approval.");
+    } catch { setMessage("Could not send a sign-in link. Please try again later or contact the owner."); }
+    finally { setBusy(false); }
+  }
+  async function submit(event) {
+    event.preventDefault(); setBusy(true); setMessage("");
+    try {
+      if (reset) {
+        const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo: `${window.location.origin}/admin.html` });
+        if (error) throw error;
+        setMessage("If this address has an account, a password reset link will arrive by email.");
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+        if (error) throw new Error("Unable to sign in. Check your email and password, or reset your password.");
+      }
+    } catch (error) { setMessage(error.message); }
+    finally { setBusy(false); setPassword(""); }
+  }
+  return <AuthPanel><h2>{reset ? "Reset Password" : "Log In"}</h2><form onSubmit={submit}>
+    <label>Email<input style={authInput} type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>
+    {!reset && <label>Password<input style={authInput} type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} /></label>}
+    <button style={authButton} disabled={busy}>{busy ? "Please wait…" : reset ? "Send reset link" : "Sign in"}</button>
+    {message && <p role="status">{message}</p>}
+  </form>
+    <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+      {!reset && <button type="button" disabled={busy} style={{ ...authButton, width: "100%", background: "transparent", border: "1px solid color-mix(in srgb, var(--gold) 53%, transparent)", color: "var(--gold-text)" }} onClick={emailLink}>Email me a sign-in link</button>}
+      <button type="button" disabled={busy} onClick={() => { setReset(!reset); setMessage(""); }} style={{ ...authButton, width: "100%", background: "transparent", color: "var(--gold-text)", padding: "8px 12px" }}>{reset ? "Back to sign in" : "Forgot password?"}</button>
+    </div></AuthPanel>;
+}
+function SetAccountPassword({ onComplete, onSignOut }) {
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  return <AuthPanel><h2>Set your password</h2><form onSubmit={async e => {
+    e.preventDefault();
+    if (password !== confirm) { setError("Passwords do not match."); return; }
+    setBusy(true); setError("");
+    try {
+      const { error: failure } = await supabase.auth.updateUser({ password });
+      if (failure) throw failure;
+      setPassword(""); setConfirm(""); onComplete();
+    } catch (failure) { setError(failure.message); }
+    finally { setBusy(false); }
+  }}>
+    <label>New password<input style={authInput} required minLength={12} type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} /></label>
+    <label>Confirm password<input style={authInput} required minLength={12} type="password" autoComplete="new-password" value={confirm} onChange={e => setConfirm(e.target.value)} /></label>
+    <p>Use at least 12 characters. A password manager can generate and save it.</p>
+    {error && <p role="alert">{error}</p>}<button style={authButton} disabled={busy}>{busy ? "Saving…" : "Save password"}</button>
+  </form><button style={{ ...authButton, marginTop: 16 }} onClick={onSignOut}>Cancel and sign out</button></AuthPanel>;
+}
+function resolveAppearance(mode,hour){return mode==="dark"||(mode==="auto"&&(hour<6||hour>=18))?"dark":"light";}
+const AppearanceContext=createContext({mode:"auto",setMode:()=>{}});
+function AppearanceControl(){const {mode,setMode}=useContext(AppearanceContext);return <label style={{display:"inline-flex",alignItems:"center",gap:8,fontSize:13}}>Appearance <select aria-label="Appearance" style={{width:"auto"}} value={mode} onChange={e=>setMode(e.target.value)}><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>;}
+function EditorialAppearance({children}){
+ const [mode,setMode]=useState(()=>{try{const m=localStorage.getItem("kkAppearance");return ["auto","light","dark"].includes(m)?m:"auto";}catch{return "auto";}});
+ const [hour,setHour]=useState(()=>new Date().getHours());
+ useEffect(()=>{const update=()=>setHour(new Date().getHours());const timer=setInterval(update,15000);window.addEventListener("focus",update);document.addEventListener("visibilitychange",update);return()=>{clearInterval(timer);window.removeEventListener("focus",update);document.removeEventListener("visibilitychange",update);};},[]);
+ useEffect(()=>{try{localStorage.setItem("kkAppearance",mode);}catch{}},[mode]);
+ const theme=resolveAppearance(mode,hour);
+ useEffect(()=>{document.documentElement.dataset.kkTheme=theme;return()=>delete document.documentElement.dataset.kkTheme;},[theme]);
+ return <AppearanceContext.Provider value={{mode,setMode}}><div className="kk-editorial" data-theme={theme}><style>{`
+ @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&family=Newsreader:wght@400;500;600;700&family=Source+Sans+3:wght@400;500;600;700&display=swap');
+ html[data-kk-theme],.kk-editorial{--page:#0c1420;--panel:#162030;--raised:#1e2d3e;--nav:#0d1e30;--input:#0f1c2a;--ink:#e2e8f0;--muted:#a6b4c6;--faint:#8998aa;--gold:#c8a86b;--gold-text:#e4c58a;--positive:#34d399;--negative:#f87171;--blue:#60a5fa;--purple:#a78bfa;--orange:#f59e0b;--pink:#ec4899;--on-accent:#0c1420;--on-solid:#0c1420;--rule:#ffffff20;--track:#ffffff12;--ink-rgb:255,255,255;--green-panel:#102a29;color-scheme:dark}
+ html[data-kk-theme="light"],.kk-editorial[data-theme="light"]{--page:#f7f4ee;--panel:#fffdfa;--raised:#ede9df;--nav:#e9e5da;--input:#fffdfa;--ink:#1b3f60;--muted:#526575;--faint:#647481;--gold:#a39159;--gold-text:#756331;--positive:#4a643c;--negative:#a04b40;--blue:#1b3f60;--purple:#725b91;--orange:#94600e;--pink:#9e526b;--on-accent:#172d3c;--on-solid:#fffdfa;--rule:#1b3f6028;--track:#1b3f6010;--ink-rgb:27,63,96;--green-panel:#edf1e8;color-scheme:light}
+ html[data-kk-theme],html[data-kk-theme] body{background:var(--page)!important;color:var(--ink)!important;margin:0}
+ .kk-editorial{min-height:100vh;background:var(--page);color:var(--ink);font:15px/1.45 "Source Sans 3",Arial,sans-serif;text-align:left;font-variant-numeric:tabular-nums}
+ .kk-editorial *{box-sizing:border-box}
+ .kk-editorial h1,.kk-editorial h2,.kk-editorial h3,.kk-editorial h4{font-family:"Newsreader",Georgia,serif!important;text-transform:none!important;letter-spacing:0!important;text-align:left;line-height:1.2;color:var(--ink)!important}
+ .kk-editorial h2{font-size:clamp(25px,3vw,36px)!important;font-weight:600!important}
+ .kk-editorial h3{font-size:21px!important;font-weight:600!important}
+ .kk-editorial :is(button,input,select,textarea,table){font-family:"Source Sans 3",Arial,sans-serif!important;font-variant-numeric:tabular-nums}
+ .kk-editorial :is(input,select,textarea){color:var(--ink)!important;background:var(--input)!important;border-color:var(--rule)!important}
+ .kk-editorial input::placeholder{color:var(--faint)!important}
+ .kk-editorial :is(input[type=checkbox],input[type=radio]){width:auto!important;accent-color:var(--gold-text)}
+ .kk-editorial :is(button,input,select,textarea,a,summary):focus-visible{outline:2px solid var(--gold-text);outline-offset:3px}
+ .kk-editorial button:disabled{opacity:.5;cursor:not-allowed}
+ .kk-editorial table{font-size:13px!important}.kk-editorial th{font-size:12px!important}
+ .kk-editorial .workspace{max-width:1600px;margin:auto}
+ .kk-editorial .kinkin-auth h1{font-family:Montserrat,Arial,sans-serif!important;text-align:center}
+ .kk-editorial .kinkin-auth h2{text-align:center}
+ .kk-editorial .share-overview svg{width:min(100%,340px);height:auto}
+ .kk-editorial .editorial-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:14px;margin:18px 0 24px}
+ .kk-editorial .editorial-kpi{padding:16px;background:var(--panel);border-top:2px solid var(--gold);border-bottom:1px solid var(--rule);min-width:0}
+ .kk-editorial .editorial-number{font:600 clamp(22px,2vw,30px)/1.2 Newsreader,Georgia,serif;overflow-wrap:anywhere}
+ .kk-editorial .editorial-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+ .kk-editorial .editorial-toolbar input,.kk-editorial .editorial-toolbar select{width:auto;max-width:100%}
+ .kk-editorial .editorial-button{padding:8px 14px;border:1px solid var(--rule);background:var(--raised);color:var(--ink);border-radius:5px}
+ .kk-editorial .trip-mobile{display:none}
+ .kk-editorial{letter-spacing:0}
+ html[data-kk-theme] #root{background:var(--page);width:100%;max-width:none;border:0;text-align:left}
+ .kk-editorial .editorial-caption{font-size:13px;color:var(--muted);line-height:1.45}
+ .kk-editorial .editorial-section{padding:20px;background:var(--panel);border-top:1px solid var(--gold);margin:18px 0 24px;min-width:0}
+ .kk-editorial .editorial-section h3,.kk-editorial .financial-health h3{margin:0 0 6px}
+ .kk-editorial .editorial-kpi{border-radius:3px;min-width:0}
+ .kk-editorial .dashboard-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .kk-editorial .dashboard-kpi{border-radius:3px!important}
+ .kk-editorial .dashboard-kpi:nth-child(-n+2) .editorial-number{font-size:clamp(23px,2.6vw,34px)}
+ .kk-editorial .operational-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;padding:14px 0;border-bottom:1px solid var(--rule)}
+ .kk-editorial .editorial-tooltip{padding:10px 14px;background:var(--panel);color:var(--ink);border:1px solid var(--rule);border-radius:4px}
+ .kk-editorial .trip-table-wrap{overflow-x:auto}
+ .kk-editorial .trip-card-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
+ .kk-editorial .trip-misc{font-size:11px;color:var(--muted);max-width:160px;white-space:normal;margin-left:auto}
+ .kk-editorial .ratio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0 24px}
+ .kk-editorial .metric-definition{font-size:12px;color:var(--muted);margin-top:10px}
+ .kk-editorial summary{cursor:pointer}
+ .kk-editorial .financial-health{border-top:1px solid var(--gold);padding:16px 0;margin:16px 0}
+ .kk-editorial .editorial-line{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--rule);font-size:13px}
+ .kk-editorial .editorial-line strong{text-align:right;overflow-wrap:anywhere}
+ .kk-editorial .editorial-line i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:8px}
+ .kk-editorial .revenue-composition{height:26px;display:flex;overflow:hidden;border-radius:3px;margin:16px 0}
+ .kk-editorial .expense-chart-panel{container-type:inline-size}
+ .kk-editorial .expense-share-chart .share-overview svg{width:min(100%,340px);height:auto;aspect-ratio:1}
+ @container (min-width:740px){.kk-editorial .expense-share-chart{grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)!important}}
+ .kk-editorial .import-dialog h2{font-size:23px!important}
+ .kk-editorial .import-dialog h3{font-size:17px!important}
+ .kk-editorial .import-dialog h4{font-size:14px!important}
+ .kk-editorial .kinkin-auth h2{font-size:25px!important}
+ @media(max-width:767px){.kk-editorial .dashboard-kpis,.kk-editorial .ratio-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.kk-editorial .editorial-kpi{padding:12px}.kk-editorial .editorial-section{padding:14px}.kk-editorial .editorial-line{grid-template-columns:minmax(0,1fr) auto;gap:5px 8px}.kk-editorial .financial-health .editorial-line>span:nth-child(2){grid-row:2;grid-column:1/-1}.kk-editorial .revenue-legend .editorial-line>span:last-child{grid-column:2;text-align:right}.kk-editorial .dashboard-kpi .editorial-number{font-size:22px!important}}
 
-export default function App() {
-  const [authed, setAuthed] = useState(false);
-  if (!authed) return <LoginGate onSuccess={() => setAuthed(true)} />;
-  return <KinKinApp />;
+ @media(max-width:767px){.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kk-editorial .trip-mobile{display:grid;gap:10px}.kk-editorial .trip-table-wrap:not(.editing){display:none}}
+ `}</style>{children}</div></AppearanceContext.Provider>;
+}
+export default function App() {return <EditorialAppearance><AuthenticatedApp /></EditorialAppearance>;}
+function AuthenticatedApp() {
+  const [session, setSession] = useState(null);
+  const [ready, setReady] = useState(false);
+  const [recovery, setRecovery] = useState(passwordLink);
+  const [member, setMember] = useState(null);
+  const [accessError, setAccessError] = useState("");
+  const previousUser = useRef(null);
+  const userId = session?.user.id;
+  useEffect(() => {
+    let active = true;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if (previousUser.current !== nextSession?.user.id) {
+        setMember(null); setAccessError(""); previousUser.current = nextSession?.user.id;
+      }
+      setSession(nextSession); setReady(true);
+      if (event === "PASSWORD_RECOVERY") setRecovery(true);
+      if (event === "SIGNED_OUT") { setMember(null); setRecovery(false); }
+    });
+    return () => { active = false; subscription.unsubscribe(); };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    if (userId) supabase.rpc("kinkin_current_member").then(({ data, error }) => {
+      if (!active) return;
+      if (error || !data?.user_id) setAccessError("This account does not have dashboard access. Contact the owner.");
+      else setMember(data);
+    }).catch(() => { if (active) setAccessError("Unable to verify access. Please sign out and try again."); });
+    return () => { active = false; };
+  }, [userId]);
+  async function signOut() {
+    const { error } = await supabase.auth.signOut({ scope: "local" });
+    if (error) { setAccessError("Sign out failed. Please try again."); return; }
+    setSession(null); setMember(null); setRecovery(false);
+  }
+  if (!ready) return <AuthPanel><p>Checking session…</p></AuthPanel>;
+  if (!session) return <LoginGate />;
+  if (recovery) return <SetAccountPassword onComplete={() => { window.history.replaceState(null, "", window.location.pathname); setRecovery(false); }} onSignOut={signOut} />;
+  if (accessError || !member || member.user_id !== session.user.id) return <AuthPanel><p role="status">{accessError || "Checking dashboard access…"}</p><button style={authButton} onClick={signOut}>Sign Out</button></AuthPanel>;
+  return <KinKinApp key={session.user.id} session={session} onSignOut={signOut} member={member} />;
 }
