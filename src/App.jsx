@@ -276,6 +276,25 @@ function buildImportReview({ trips, expenses, pettyTopups, kas, pettyHolders, as
   return { errors: [...new Set(errors)], warnings: uniqueWarnings, plan, amounts, holderId: selected, projectedTrips, projectedExpenses, ready: !errors.length && acknowledged && (!uniqueWarnings.length || reason.trim().length >= 10) };
 }
 
+// Summarize the final, validated plan rather than the initial parse flags.
+function summarizeImportReview(review, parsed, controls) {
+  const { tripPlan, expensePlan } = review.plan;
+  const entries = [...tripPlan, ...expensePlan];
+  const complete = tripPlan.length === parsed.trips.length && expensePlan.length === parsed.expenses.length
+    && entries.length > 0 && entries.every((p) => ["add", "update", "skip"].includes(p.action));
+  const count = (action) => entries.filter((p) => p.action === action).length;
+  const added = count("add"), updated = count("update"), unchanged = count("skip");
+  const changes = added + updated;
+  const delta = (plan, field) => plan.filter((p) => p.action !== "skip").reduce((sum, p) => sum + Number(p.incoming[field] || 0) - Number(p.before?.[field] || 0), 0);
+  return {
+    complete, added, updated, unchanged, changes,
+    nothingToSave: complete && changes === 0 && !controls && review.errors.length === 0,
+    reconciliationOnly: complete && changes === 0 && !!controls,
+    revenueDelta: delta(tripPlan, "jual"), tripCostDelta: delta(tripPlan, "total"),
+    expenseDelta: delta(expensePlan, "amount"),
+  };
+}
+
 function selectMonthlyRows(sheets, monthYear) {
   const candidates = sheets.filter(({ rows }) => rows.some((r) => importText(r[0]) === "NO" && importText(r[1]).includes("TANGGAL")));
   const monthNames = ["JAN", "FEB", "MAR", "APR", "MEI", "JUNI", "JULI", "AGST", "SEPT", "OKT", "NOV", "DES"];
@@ -827,7 +846,11 @@ function KinKinApp({ session, onSignOut, member }) {
     const { parsed, monthYear, fileName } = uploadModal;
 
     const review = buildImportReview({ trips, expenses, pettyTopups, kas, pettyHolders, assets, parsed, month: monthYear, controls: uploadModal.controls, holderId: uploadModal.holderId, importLogs, reason: uploadModal.reason, acknowledged: uploadModal.acknowledged });
-    if (!review.ready) { showToast("Resolve the listed issues and confirm your review before saving.", "error"); return; }
+    const summary = summarizeImportReview(review, parsed, uploadModal.controls);
+    // A routine identical upload is a true no-op: no transaction, log or activity writes.
+    // A workbook with cash controls can still intentionally record reconciliation.
+    if (summary.nothingToSave) { setUploadModal(null); return; }
+    if (!review.ready || !summary.complete) { showToast("Resolve the listed issues and confirm your review before saving.", "error"); return; }
     const plan = review.plan;
     const clean = ({ _isDuplicate, _importAction, _previousTotal, usePettyCash, ...value }) => {
       void _isDuplicate; void _importAction; void _previousTotal; void usePettyCash;
@@ -890,7 +913,7 @@ function KinKinApp({ session, onSignOut, member }) {
     const skips = [];
     if (skippedCount > 0)    skips.push(`${skippedCount} duplicate trips skipped`);
     if (skippedExpCount > 0) skips.push(`${skippedExpCount} duplicate expenses skipped`);
-    const msg = `✅ Imported: ${parts.join(" + ")}${skips.length ? ` (${skips.join(", ")})` : ""}`;
+    const msg = summary.reconciliationOnly ? "Cash reconciliation saved. No transaction changes." : `✅ Imported: ${parts.join(" + ")}${skips.length ? ` (${skips.join(", ")})` : ""}`;
     showToast(msg);
     setUploadModal(null);
   };
@@ -1073,198 +1096,130 @@ function KinKinApp({ session, onSignOut, member }) {
         </div>
       )}
 
-      {/* Upload Modal — 2-step flow: pick month/year → preview → confirm */}
-      {uploadModal && (
-        <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-          <div style={{ background: "#162030", border: "1px solid #A39159", borderRadius: 10, padding: 24, maxWidth: 700, width: "100%", maxHeight: "90vh", overflowY: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 20 }}>
-              <div>
-                <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>
-                  {uploadModal.previewReady ? "Preview Import" : "Import Monthly Report"}
-                </h3>
-                <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>
-                  File: <span style={{ color: "#c8a86b" }}>{uploadModal.fileName}</span>
+      {/* Spreadsheet import: upload, review actual changes, confirm */}
+      {uploadModal && (() => {
+        const preview = uploadModal.previewReady && importReview;
+        const parsed = uploadModal.parsed;
+        const summary = preview ? summarizeImportReview(importReview, parsed, uploadModal.controls) : null;
+        const plan = preview ? importReview.plan : null;
+        const noOp = summary?.nothingToSave;
+        const actionNames = { add: "New", update: "Updated", skip: "Unchanged", review: "Needs review" };
+        const actionColors = { add: "#6ee7b7", update: "#f6d28a", skip: "#b5c2d3", review: "#fca5a5" };
+        const signed = (n) => (n > 0 ? "+" : "") + fmt(n);
+        const tripRows = preview ? parsed.trips.map((incoming, i) => ({ ...(plan.tripPlan[i] || { incoming, action: "review" }), i })) : [];
+        const expenseRows = preview ? parsed.expenses.map((incoming, i) => ({ ...(plan.expensePlan[i] || { incoming, action: "review" }), i })) : [];
+        const changeTrips = tripRows.filter((p) => p.action !== "skip");
+        const changeExpenses = expenseRows.filter((p) => p.action !== "skip");
+        const sameTrips = tripRows.filter((p) => p.action === "skip");
+        const sameExpenses = expenseRows.filter((p) => p.action === "skip");
+        const editExpense = (i, patch) => setUploadModal((prev) => ({ ...prev, acknowledged: false, parsed: { ...prev.parsed, expenses: prev.parsed.expenses.map((x, j) => j === i ? { ...x, ...patch } : x) } }));
+        const badge = (action) => <span className="imp-badge" style={{ color: actionColors[action] }}>{actionNames[action]}</span>;
+        const field = (p, key, label, format = (v) => v || "—") => <div><span className="imp-muted">{label}: </span>{p.action === "update" && p.before?.[key] !== p.incoming[key] && <><span className="imp-old">{format(p.before?.[key])}</span>{" → "}</>}{format(p.incoming[key])}</div>;
+        const renderTrips = (rows) => <div className="imp-records">{rows.map((p) => <article key={p.i} className="imp-record">
+          <div className="imp-row"><strong>{p.incoming.destination || "Trip"} · {p.incoming.contNo || p.incoming.invNo || "No reference"}</strong>{badge(p.action)}</div>
+          <div className="imp-fields">{field(p, "date", "Date")}{field(p, "nopol", "Truck")}{field(p, "invNo", "Invoice")}{field(p, "contNo", "Container")}{field(p, "destination", "Destination")}{field(p, "jual", "Invoiced", fmt)}{field(p, "total", "Trip cost", fmt)}{field(p, "profit", "Trip profit", fmt)}</div>
+          {p.action === "update" && <div className="imp-muted">Source corrections replace the matching trip; its record ID stays the same.</div>}
+        </article>)}</div>;
+        const renderExpenses = (rows) => <div className="imp-records">{rows.map((p) => {
+          const e = parsed.expenses[p.i];
+          const paidBy = e.paidBy || (e.usePettyCash === false ? "main_cash" : "petty_cash");
+          return <article key={p.i} className="imp-record">
+            <div className="imp-row"><strong>{p.incoming.description || "Expense"}</strong>{badge(p.action)}</div>
+            <div className="imp-fields">{field(p, "date", "Date")}{field(p, "truck", "Truck")}{field(p, "category", "Category")}{field(p, "amount", "Amount", fmt)}{p.action === "update" && p.before?.paidBy !== p.incoming.paidBy && field(p, "paidBy", "Payment source")}</div>
+            <label className="imp-label">Paid from<select aria-label={`Payment source ${p.i + 1}`} disabled={parsed.structured} value={paidBy} onChange={(ev) => editExpense(p.i, { paidBy: ev.target.value, holderId: "", cashEntryId: "" })}>
+              <option value="petty_cash">Petty cash</option><option value="main_cash">Main cash</option><option value="personal_advance">Personal advance</option>
+            </select></label>
+            {paidBy === "main_cash" && <label className="imp-label">Existing cash payment ID<input aria-label={`Cash entry ID ${p.i + 1}`} placeholder="Matching cash-out entry ID" disabled={parsed.structured} value={e.cashEntryId || ""} onChange={(ev) => editExpense(p.i, { cashEntryId: ev.target.value })} /></label>}
+          </article>;
+        })}</div>;
+        return <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.78)", zIndex: 1000, display: "grid", placeItems: "center", padding: 12 }}>
+          <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
+            <style>{`
+              .import-dialog { width: 100%; max-width: 720px; max-height: 94vh; max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #c8a86b55; border-radius: 14px; background: #162030; color: #e2e8f0; text-align: left; font-size: 13px; line-height: 1.5; box-shadow: 0 20px 70px #0008; }
+              .import-dialog h2, .import-dialog h3, .import-dialog h4 { color: #f1f5f9; margin: 0; line-height: 1.35; }
+              .import-dialog h2 { font-size: 19px; } .import-dialog h3 { font-size: 15px; } .import-dialog h4 { font-size: 13px; }
+              .import-dialog .imp-header { padding: 18px 20px 14px; border-bottom: 1px solid #ffffff14; }
+              .import-dialog .imp-body { overflow-y: auto; min-height: 0; padding: 18px 20px; display: grid; gap: 14px; }
+              .import-dialog .imp-footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid #ffffff14; background: #162030; }
+              .import-dialog .imp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+              .import-dialog .imp-muted { color: #b5c2d3; font-size: 12px; }
+              .import-dialog .imp-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: #a6b4c6; font-size: 11px; }
+              .import-dialog .imp-steps strong { color: #e4c58a; }
+              .import-dialog .imp-card { padding: 14px; border: 1px solid #ffffff16; border-radius: 9px; background: #101b2a; display: grid; gap: 10px; min-width: 0; }
+              .import-dialog .imp-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+              .import-dialog .imp-metric { background: #0c1420; padding: 10px; border: 1px solid #ffffff14; border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
+              .import-dialog .imp-metric strong { display: block; font-size: 23px; line-height: 1.2; margin-top: 4px; font-variant-numeric: tabular-nums; }
+              .import-dialog .imp-records { max-height: 340px; overflow: auto; display: grid; gap: 8px; margin-top: 10px; }
+              .import-dialog .imp-record { padding: 12px; border: 1px solid #ffffff16; background: #0c1420; border-radius: 7px; display: grid; gap: 8px; overflow-wrap: anywhere; }
+              .import-dialog .imp-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 5px 12px; font-size: 12px; }
+              .import-dialog .imp-old { color: #a6b4c6; text-decoration: line-through; }
+              .import-dialog .imp-badge { font-size: 11px; font-weight: 700; border: 1px solid currentColor; padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+              .import-dialog summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #e2e8f0; overflow-wrap: anywhere; }
+              .import-dialog .imp-label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; }
+              .import-dialog .imp-label :is(input,select,textarea) { min-height: 40px; width: 100%; box-sizing: border-box; }
+              .import-dialog .imp-label textarea { min-height: 74px; resize: vertical; }
+              .import-dialog .imp-check { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
+              .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: #c8a86b; }
+              .import-dialog .imp-button { border: 1px solid #ffffff28; background: transparent; color: #e2e8f0; padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
+              .import-dialog .imp-primary { background: #c8a86b; color: #0c1420; border-color: #c8a86b; }
+              .import-dialog .imp-button:disabled { opacity: .45; cursor: not-allowed; }
+              .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid #e4c58a; outline-offset: 2px; }
+              .import-dialog .imp-table { width: 100%; min-width: 430px; border-collapse: collapse; font-size: 12px; }
+              .import-dialog .imp-table th, .import-dialog .imp-table td { text-align: right; padding: 7px; border-bottom: 1px solid #ffffff16; white-space: nowrap; }
+              .import-dialog .imp-table th:first-child, .import-dialog .imp-table td:first-child { text-align: left; }
+              @media(max-width: 480px) { .import-dialog .imp-header,.import-dialog .imp-body,.import-dialog .imp-footer { padding: 14px; } .import-dialog .imp-metric { padding: 8px; } .import-dialog .imp-metric strong { font-size: 20px; } .import-dialog .imp-footer .imp-primary { flex: 1 1 100%; } }
+            `}</style>
+            <header className="imp-header">
+              <div className="imp-row"><h2 id="import-title">Import spreadsheet</h2><button type="button" className="imp-button" aria-label="Close import" disabled={importing} onClick={() => setUploadModal(null)}>✕</button></div>
+              <div className="imp-muted" style={{ overflowWrap: "anywhere", marginTop: 5 }}>{uploadModal.fileName}{preview ? ` · ${uploadModal.monthYear}` : ""}</div>
+              <div className="imp-steps"><span>{preview ? "✓ Upload" : <strong>1. Upload</strong>}</span><span>{preview ? <strong>2. Review changes</strong> : "2. Review changes"}</span><span>3. Save</span></div>
+            </header>
+            <div className="imp-body">
+              {uploadModal.error && <div className="imp-card" role="alert" style={{ color: "#fca5a5" }}>{uploadModal.error}</div>}
+              {!preview ? <div className="imp-card">
+                <h3>Which month is this report for?</h3>
+                <label className="imp-label">Accounting month<input type="month" value={uploadModal.monthYear} disabled={importing} onChange={(e) => setUploadModal({ ...uploadModal, monthYear: e.target.value })} /></label>
+                <p className="imp-muted">We'll compare the spreadsheet with existing trips and expenses for the selected period. Nothing is saved until you confirm.</p>
+              </div> : <>
+                <div className="imp-card" style={noOp ? { borderColor: "#34d39966", background: "#102a29" } : {}}>
+                  <h3 style={{ color: noOp ? "#6ee7b7" : "#f1f5f9" }}>{noOp ? "✓ You're already up to date" : summary.reconciliationOnly ? "No transaction changes" : !summary.complete ? "Some records need review" : summary.changes ? "Review the changes" : "No changes detected — review required"}</h3>
+                  <p>{noOp ? `All ${summary.unchanged} records match your database. Nothing needs to be saved.` : summary.reconciliationOnly ? "The transactions match. You can still review and save the workbook's cash reconciliation." : !summary.complete ? "Resolve the issues below before the comparison can be completed." : "Only new and updated transactions will be saved. Existing records not in this file will be retained."}</p>
+                  <div className="imp-metrics">{[["New", summary.added, "#6ee7b7"], ["Updated", summary.updated, "#f6d28a"], ["Unchanged", summary.unchanged, "#b5c2d3"]].map(([label, count, color]) => <div key={label} className="imp-metric"><span className="imp-muted">{label}</span><strong style={{ color }}>{summary.complete ? count : "—"}</strong></div>)}</div>
+                  <div className="imp-muted">{parsed.trips.length} trips · {parsed.expenses.length} expenses checked</div>
                 </div>
-              </div>
-              <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "6px 12px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                Cancel
-              </button>
-            </div>
-
-            {uploadModal.error && <div role="alert" style={{ color: "#f87171", marginBottom: 16, fontSize: 13 }}>{uploadModal.error}</div>}
-
-            {!uploadModal.previewReady ? (
-              <>
-                {/* Step 1: Confirm month/year */}
-                <div style={{ background: "#0c1420", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: 20, marginBottom: 16 }}>
-                  <div style={{ fontSize: 12, color: "#e2e8f0", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Which month is this report for?</div>
-                  <input
-                    type="month"
-                    value={uploadModal.monthYear}
-                    onChange={(e) => setUploadModal({ ...uploadModal, monthYear: e.target.value })}
-                    style={{ fontSize: 15, padding: "10px 14px" }}
-                  />
-                  <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 10, lineHeight: 1.6 }}>
-                    The system will use this period to:<br />
-                    • Validate trip dates against the selected month<br />
-                    • Date the additional expenses (PENGELUARAN TAMBAHAN)<br />
-                    • Label this import in the log
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-                  <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Cancel
-                  </button>
-                  <button onClick={proceedWithUpload} disabled={importing} style={{ background: "#c8a86b", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer", opacity: importing ? 0.5 : 1 }}>
-                    {importing ? "Parsing..." : "Parse & Preview"}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                {/* Step 2: Preview parsed data */}
-                <div style={{ background: "rgba(52,211,153,0.08)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 6, padding: 16, marginBottom: 16 }}>
-                  <div style={{ fontSize: 12, color: "#34d399", fontWeight: 600, marginBottom: 8 }}>PARSED SUCCESSFULLY</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14 }}>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>PERIOD</div>
-                      <div style={{ fontSize: 14, color: "#c8a86b", fontWeight: 600 }}>{uploadModal.monthYear}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>FILE</div>
-                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }} title={uploadModal.fileName}>{uploadModal.fileName.length > 24 ? uploadModal.fileName.slice(0, 22) + "…" : uploadModal.fileName}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TRIPS FOUND</div>
-                      <div style={{ fontSize: 14, color: "#34d399", fontWeight: 600 }}>{uploadModal.parsed.trips.length}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL INVOICED</div>
-                      <div style={{ fontSize: 14, color: "#34d399", fontWeight: 600 }}>{fmt(uploadModal.parsed.trips.reduce((s, t) => s + (Number(t.jual) || 0), 0))}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>EXPENSES FOUND</div>
-                      <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 600 }}>{uploadModal.parsed.expenses.length}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>TOTAL EXPENSES</div>
-                      <div style={{ fontSize: 14, color: "#f59e0b", fontWeight: 600 }}>{fmt(uploadModal.parsed.expenses.reduce((s, e) => s + (Number(e.amount) || 0), 0))}</div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Source trip preview */}
-                {uploadModal.parsed.trips.length > 0 && (() => {
-                  const newCount = uploadModal.parsed.trips.filter(t => !t._isDuplicate).length;
-                  const skipCount = uploadModal.parsed.trips.length - newCount;
-                  return (
-                  <details open style={{ marginBottom: 14 }}>
-                    <summary style={{ cursor: "pointer", color: "#34d399", fontSize: 12, fontWeight: 600, padding: "8px 0" }}>
-                      Trips ({uploadModal.parsed.trips.length}) —{" "}
-                      <span style={{ color: "#34d399" }}>{newCount} new or updated</span>
-                      {skipCount > 0 && <span style={{ color: "rgba(255,255,255,0.25)" }}>, {skipCount} unchanged (will skip)</span>}
-                      <span style={{ color: "#c8a86b", fontWeight: 400 }}> — correct transaction fields in the source file</span>
-                    </summary>
-                    <div style={{ background: "#0c1420", borderRadius: 4, maxHeight: 300, overflowY: "auto", marginTop: 6 }}>
-                      <table style={{ width: "100%", fontSize: 11, borderCollapse: "collapse" }}>
-                        <thead>
-                          <tr style={{ color: "rgba(255,255,255,0.7)", background: "#1e2d3e", position: "sticky", top: 0 }}>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>DATE</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>INV NO</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>DESTINATION</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>PLATE</th>
-                            <th style={{ textAlign: "left", padding: "6px 8px" }}>CONTAINER</th>
-                            <th style={{ textAlign: "right", padding: "6px 8px" }}>INVOICED</th>
-                            <th style={{ textAlign: "right", padding: "6px 8px" }}>PROFIT</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {uploadModal.parsed.trips.map((t, i) => {
-                            const iStyle = { padding: "4px 6px", background: "#1e2d3e", border: "1px solid rgba(255,255,255,0.08)", color: "#e2e8f0", fontSize: 11, fontFamily: "inherit", width: "100%", borderRadius: 3, outline: "none" };
-                            const updateTrip = (field, val) => {
-                              setUploadModal((prev) => {
-                                const updated = prev.parsed.trips.map((trip, idx) => {
-                                  if (idx !== i) return trip;
-                                  const t2 = { ...trip, [field]: val };
-                                  const jual = field === "jual" ? Number(val) : Number(t2.jual) || 0;
-                                  const total = (Number(t2.sangu) || 0) + (Number(t2.lainAmt) || 0);
-                                  return { ...t2, jual, total, profit: jual - total };
-                                });
-                                return { ...prev, parsed: { ...prev.parsed, trips: updated } };
-                              });
-                            };
-                            const rowStyle = t._isDuplicate ? { borderBottom: "1px solid rgba(255,255,255,0.08)", opacity: 0.4, background: "#1e2d3e" } : { borderBottom: "1px solid rgba(255,255,255,0.08)" };
-                            return (
-                              <tr key={i} style={rowStyle}>
-                                <td style={{ padding: "4px 4px" }}><input type="date" value={t.date || ""} onChange={(e) => updateTrip("date", e.target.value)} style={iStyle} disabled={true} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.invNo || ""} placeholder="Inv #" onChange={(e) => updateTrip("invNo", e.target.value)} style={iStyle} disabled={true} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.destination || ""} onChange={(e) => updateTrip("destination", e.target.value)} style={iStyle} disabled={true} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.nopol || ""} onChange={(e) => updateTrip("nopol", e.target.value)} style={{ ...iStyle, color: "#c8a86b" }} disabled={true} /></td>
-                                <td style={{ padding: "4px 4px" }}><input value={t.contNo || ""} onChange={(e) => updateTrip("contNo", e.target.value)} style={{ ...iStyle, color: "rgba(255,255,255,0.45)" }} disabled={true} /></td>
-                                <td style={{ padding: "4px 4px" }}><input type="number" value={t.jual ?? ""} onChange={(e) => updateTrip("jual", e.target.value)} style={{ ...iStyle, textAlign: "right" }} disabled={true} /></td>
-                                <td style={{ padding: "4px 8px", textAlign: "right", color: (t.profit || 0) >= 0 ? "#34d399" : "#f87171", whiteSpace: "nowrap" }}>
-                                  {t._isDuplicate ? <span style={{ color: "#bbb", fontSize: 10 }}>skip</span> : fmt(t.profit || 0)}
-                                  {t._importAction === "update" && <div style={{ color: "#fbbf24", fontSize: 10 }}>Cost: {fmt(t._previousTotal)} → {fmt(t.total)}</div>}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </details>
-                  );
-                })()}
-
-                <details style={{ marginBottom: 14 }}>
-                  <summary>Expense payment sources ({uploadModal.parsed.expenses.length})</summary>
-                  <p>Source values are read-only. Correct amounts and dates in the workbook. For legacy sheets, classify who paid each expense here.</p>
-                  <div style={{ maxHeight: 260, overflow: "auto" }}>
-                    {uploadModal.parsed.expenses.map((e, i) => <div key={i} style={{ padding: 8, borderBottom: "1px solid #334155" }}>
-                      <span>{e.date} · {e.description} · {fmt(e.amount)} · {importReview?.plan.expensePlan[i]?.action || "review"} </span>
-                      <select aria-label={`Payment source ${i + 1}`} disabled={uploadModal.parsed.structured} value={e.paidBy || (e.usePettyCash === false ? "main_cash" : "petty_cash")} onChange={(ev) => setUploadModal((prev) => ({ ...prev, acknowledged: false, parsed: { ...prev.parsed, expenses: prev.parsed.expenses.map((x, j) => j === i ? { ...x, paidBy: ev.target.value, holderId: "", cashEntryId: "" } : x) } }))}>
-                        <option value="petty_cash">Petty cash</option><option value="main_cash">Main cash</option><option value="personal_advance">Personal advance</option>
-                      </select>
-                      {(e.paidBy === "main_cash" || (!e.paidBy && e.usePettyCash === false)) && <input aria-label={`Cash entry ID ${i + 1}`} placeholder="Existing cash entry ID" disabled={uploadModal.parsed.structured} value={e.cashEntryId || ""} onChange={(ev) => setUploadModal((prev) => ({ ...prev, acknowledged: false, parsed: { ...prev.parsed, expenses: prev.parsed.expenses.map((x, j) => j === i ? { ...x, cashEntryId: ev.target.value } : x) } }))} />}
-                    </div>)}
-                  </div>
-                </details>
-                {importReview && <section aria-label="Import reconciliation" style={{ padding: 16, background: "#142234", marginBottom: 14 }}>
-                  <h3>{uploadModal.controls ? "Review cash reconciliation" : "Review import"}</h3>
-                  <p>{uploadModal.controls ? `${uploadModal.controls.sourceRef} · Coverage through ${uploadModal.controls.through}` : "Import trips and expenses now. Cash balances are not reconciled by this upload; reconcile them separately with your Kas sheet."}</p>
-                  <label>Petty-cash holder <select aria-label="Reconciliation holder" value={importReview.holderId} onChange={(ev) => setUploadModal({ ...uploadModal, holderId: ev.target.value, acknowledged: false })}><option value="">Select holder</option>{pettyHolders.filter((h) => h.active).map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}</select></label>
-                  {importReview.amounts && <table style={{ width: "100%", margin: "12px 0" }}>
-                    <thead><tr><th>Control</th><th>Sheet</th><th>Website after import</th><th>Difference</th></tr></thead>
-                    <tbody>{[["Opening", "opening", "priorOpening"], ["Transfers", "transfers", "actualTransfers"], ["Spending", "spending", "afterSpending"], ["Closing", "closing", "afterClosing"]].map(([label, source, after]) => <tr key={label}><td>{label}</td><td>{fmt(importReview.amounts[source])}</td><td>{fmt(importReview.amounts[after])}</td><td>{fmt(importReview.amounts[after] - importReview.amounts[source])}</td></tr>)}</tbody>
-                  </table>}
-                  <p>{["add", "update", "skip"].map((action) => `${action}: ${[...importReview.plan.tripPlan, ...importReview.plan.expensePlan].filter((p) => p.action === action).length}`).join(" · ")}</p>
-                  {importReview.errors.map((message) => <p role="alert" key={message} style={{ color: "#f87171" }}>{message}</p>)}
-                  {importReview.warnings.map((message) => <p key={message} style={{ color: "#fbbf24" }}>{message}</p>)}
-                  {importReview.warnings.length > 0 && <label>Review / correction reason (at least 10 characters required)<textarea aria-label="Review reason" value={uploadModal.reason || ""} onChange={(ev) => setUploadModal({ ...uploadModal, reason: ev.target.value, acknowledged: false })} /></label>}
-                  <label style={{ display: "block", marginTop: 12 }}><input type="checkbox" style={{ width: "auto" }} checked={!!uploadModal.acknowledged} onChange={(ev) => setUploadModal({ ...uploadModal, acknowledged: ev.target.checked })} /> {uploadModal.controls ? "I checked the source, payment classifications and reconciliation totals." : "I reviewed the trips, expenses and payment sources."}</label>
+                {summary.complete && <div className="imp-card">
+                  <h3>Impact of this upload</h3>
+                  <div className="imp-row"><span>Invoiced revenue change</span><strong>{signed(summary.revenueDelta)}</strong></div>
+                  <div className="imp-row"><span>Trip cost change</span><strong>{signed(summary.tripCostDelta)}</strong></div>
+                  <div className="imp-row"><span>Expense records change</span><strong>{signed(summary.expenseDelta)}</strong></div>
+                  {!noOp && <p className="imp-muted">Net differences from existing records, not spreadsheet totals. Trip costs may also appear in expense records; do not add these figures together.</p>}
+                  <details><summary className="imp-muted">View original spreadsheet totals</summary><div className="imp-fields" style={{ marginTop: 8 }}><div>Invoiced: {fmt(parsed.trips.reduce((sum,t) => sum + Number(t.jual || 0),0))}</div><div>Expenses: {fmt(parsed.expenses.reduce((sum,e) => sum + Number(e.amount || 0),0))}</div></div></details>
+                </div>}
+                {!noOp && importReview.errors.length > 0 && <section className="imp-card" role="alert" style={{ borderColor: "#f8717166" }}><h3 style={{ color: "#fca5a5" }}>Resolve before saving ({importReview.errors.length})</h3>{importReview.errors.map((message) => <p key={message} style={{ color: "#fca5a5" }}>• {message}</p>)}</section>}
+                {changeTrips.length > 0 && <details className="imp-card" open><summary>Trips to review ({changeTrips.length})</summary><p className="imp-muted">Correct transaction values in the source spreadsheet, then upload again.</p>{renderTrips(changeTrips)}</details>}
+                {changeExpenses.length > 0 && <details className="imp-card" open><summary>Expenses to review ({changeExpenses.length})</summary><p className="imp-muted">{parsed.structured ? "Payment sources are defined in the workbook." : "Check who paid each expense. Legacy expenses default to petty cash."} No cash transfers are created by importing.</p>{renderExpenses(changeExpenses)}</details>}
+                {(sameTrips.length > 0 || sameExpenses.length > 0) && <details className="imp-card"><summary>Unchanged records ({sameTrips.length + sameExpenses.length})</summary><p className="imp-muted">These records will be skipped unless you change a payment classification.</p>{sameTrips.length > 0 && <details><summary>Trips ({sameTrips.length})</summary>{renderTrips(sameTrips)}</details>}{sameExpenses.length > 0 && <details><summary>Expenses ({sameExpenses.length})</summary>{renderExpenses(sameExpenses)}</details>}</details>}
+                {!noOp && <section className="imp-card" aria-label="Payment and reconciliation">
+                  <h3>{uploadModal.controls ? "Cash reconciliation" : "Payment sources"}</h3>
+                  <p className="imp-muted">{uploadModal.controls ? `Workbook control: ${uploadModal.controls.sourceRef} · through ${uploadModal.controls.through}` : "This upload does not reconcile cash balances. Reconcile them separately with your Kas sheet."}</p>
+                  <label className="imp-label">Petty-cash holder<select aria-label="Reconciliation holder" value={importReview.holderId} onChange={(ev) => setUploadModal({ ...uploadModal, holderId: ev.target.value, acknowledged: false })}><option value="">Select holder</option>{pettyHolders.filter((h) => h.active).map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}</select></label>
+                  {importReview.amounts && <div style={{ overflowX: "auto" }}><table className="imp-table"><thead><tr><th>Control</th><th>Sheet</th><th>After import</th><th>Difference</th></tr></thead><tbody>{[["Opening", "opening", "priorOpening"], ["Transfers", "transfers", "actualTransfers"], ["Spending", "spending", "afterSpending"], ["Closing", "closing", "afterClosing"]].map(([label, source, after]) => <tr key={label}><td>{label}</td><td>{fmt(importReview.amounts[source])}</td><td>{fmt(importReview.amounts[after])}</td><td>{fmt(importReview.amounts[after] - importReview.amounts[source])}</td></tr>)}</tbody></table></div>}
+                  {importReview.warnings.length > 0 && <div style={{ display: "grid", gap: 6 }}><h4 style={{ color: "#f6d28a" }}>Review warnings</h4>{importReview.warnings.map((message) => <p key={message} style={{ color: "#f6d28a" }}>• {message}</p>)}<label className="imp-label">Review / correction reason (at least 10 characters)<textarea aria-label="Review reason" value={uploadModal.reason || ""} onChange={(ev) => setUploadModal({ ...uploadModal, reason: ev.target.value, acknowledged: false })} /></label></div>}
+                  <label className="imp-check"><input type="checkbox" checked={!!uploadModal.acknowledged} onChange={(ev) => setUploadModal({ ...uploadModal, acknowledged: ev.target.checked })} /><span>{uploadModal.controls ? "I checked the source, payment classifications and reconciliation totals." : "I reviewed the changes and payment sources."}</span></label>
+                  <p className="imp-muted">Saved imports can be reviewed in Settings → Import History.</p>
                 </section>}
-
-                <div style={{ background: "rgba(96,165,250,0.08)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 4, padding: 12, fontSize: 11, color: "#e2e8f0", marginBottom: 14 }}>
-                  This import will be saved as a log entry. You can delete the whole batch later if uploaded wrongly — from Settings → Import History.
-                </div>
-
-                <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-                  <button onClick={() => setUploadModal({ ...uploadModal, previewReady: false, parsed: null })} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Back
-                  </button>
-                  <button onClick={cancelGlobalImport} style={{ background: "transparent", color: "rgba(255,255,255,0.45)", border: "1px solid rgba(255,255,255,0.08)", padding: "10px 20px", borderRadius: 4, fontSize: 12, cursor: "pointer" }}>
-                    Cancel
-                  </button>
-                  <button disabled={!importReview?.ready} onClick={confirmGlobalImport} style={{ background: "#34d399", color: "#fff", border: "none", padding: "10px 24px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-                    Confirm Import ({uploadModal.parsed.trips.length + uploadModal.parsed.expenses.length} entries)
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+              </>}
+            </div>
+            <footer className="imp-footer">
+              {!preview ? <><button className="imp-button" disabled={importing} onClick={cancelGlobalImport}>Cancel</button><button className="imp-button imp-primary" disabled={importing || !uploadModal.monthYear} onClick={proceedWithUpload}>{importing ? "Checking spreadsheet…" : "Review changes"}</button></> : noOp ? <button className="imp-button imp-primary" onClick={() => setUploadModal(null)}>Done</button> : <>
+                <button className="imp-button" onClick={() => setUploadModal({ ...uploadModal, previewReady: false, parsed: null, error: "" })}>Back</button>
+                <button className="imp-button" onClick={cancelGlobalImport}>Cancel</button>
+                <button className="imp-button imp-primary" disabled={!importReview.ready || !summary.complete} onClick={confirmGlobalImport}>{summary.reconciliationOnly ? "Save reconciliation" : summary.complete && summary.changes > 0 ? `Save ${summary.changes} change${summary.changes === 1 ? "" : "s"}` : "Save import"}</button>
+              </>}
+            </footer>
+          </section>
+        </div>;
+      })()}
 
       {/* Confirmation Modal — replaces window.confirm */}
       {confirmModal && (
