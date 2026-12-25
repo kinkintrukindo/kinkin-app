@@ -648,6 +648,87 @@ const CAT_COLOR = {
   Other: "#6b7280",
 };
 
+// Chart-only palette; transaction tags and accounting categories are unchanged.
+const EXPENSE_CHART_COLORS = {
+  Salary: "#c8a86b",
+  "Prepaid Spareparts - Non Operating": "#638ca8",
+  Other: "#789783",
+  Admin: "#a69acb",
+  "Spare Parts": "#819fb5",
+  Repair: "#ce8c7e",
+  Garage: "#4cb39a",
+  "Prepaid Garage - Non Operating": "#8b9aab",
+  Toll: "#659bc8",
+  Tax: "#a4aab5",
+  Fuel: "#d6b46d",
+  "Unallocated expense — detail pending": "#77869a",
+  "Office Rent": "#9e8c75",
+  Utilities: "#7fb9b0",
+  Insurance: "#b88c9a",
+  Marketing: "#b3a475",
+  "Prepaid Others - Non Operating": "#9698b6",
+};
+function expenseChartShares(byCategory) {
+  const entries = Object.entries(byCategory).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = entries.reduce((sum, [, amount]) => sum + amount, 0);
+  const valid = total > 0 && entries.every(([, amount]) => Number.isFinite(amount) && amount >= 0);
+  let offset = 0;
+  const rows = entries.map(([category, amount]) => {
+    const pct = valid ? amount / total * 100 : 0;
+    const row = { category, amount, pct, offset, color: EXPENSE_CHART_COLORS[category] || "#8795a8" };
+    offset += pct;
+    return row;
+  });
+  return { total, rows, valid };
+}
+
+function ExpenseBreakdownChart({ byCategory, title = "Expense Breakdown by Category", marginBottom = 0 }) {
+  const { total, rows, valid } = expenseChartShares(byCategory);
+  const largest = rows[0];
+  const compactTotal = total >= 1000000000 ? `${(total / 1000000000).toFixed(2)}B` : total >= 1000000 ? `${(total / 1000000).toFixed(1)}M` : total >= 1000 ? `${(total / 1000).toFixed(1)}K` : String(total);
+  return <section style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom, minWidth: 0, textAlign: "left" }}>
+    <style>{`
+      .expense-share-chart { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr)); align-items: start; gap: 22px; }
+      .expense-share-chart .share-overview { display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; }
+      .expense-share-chart .share-list { min-width: 0; display: grid; gap: 12px; }
+      .expense-share-chart .share-label { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; line-height: 1.5; }
+      .expense-share-chart .share-name { display: flex; align-items: baseline; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
+      .expense-share-chart .share-values { display: flex; gap: 8px; align-items: baseline; margin-left: auto; font-variant-numeric: tabular-nums; }
+      .expense-share-chart .share-track { position: relative; height: 6px; border-radius: 4px; background: #ffffff10; overflow: hidden; }
+      .expense-share-chart .share-track::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), #ffffff24 calc(25% - 1px), #ffffff24 25%); }
+      .expense-share-chart .share-axis { display: flex; justify-content: space-between; color: #a6b4c6; font-size: 10px; font-variant-numeric: tabular-nums; }
+    `}</style>
+    <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 6, letterSpacing: 0.7, textTransform: "uppercase", fontWeight: 700 }}>{title}</h3>
+    <p style={{ color: "#a6b4c6", fontSize: 11, marginBottom: 18 }}>Share of total expenses · 0–100% scale</p>
+    {!rows.length ? <p style={{ color: "#a6b4c6", fontSize: 13 }}>No expenses for this period.</p> : <div className="expense-share-chart">
+      <div className="share-overview">
+        {valid && <svg role="img" aria-label={`Expense distribution, total ${fmt(total)}`} width="200" height="200" viewBox="0 0 200 200" style={{ maxWidth: "100%", flexShrink: 0 }}>
+          <circle cx="100" cy="100" r="77" fill="none" stroke="#ffffff10" strokeWidth="28" />
+          {rows.filter((row) => row.pct > 0).map((row) => <circle key={row.category} cx="100" cy="100" r="77" fill="none" stroke={row.color} strokeWidth="28" pathLength="100" strokeDasharray={`${row.pct} ${Math.max(0, 100 - row.pct)}`} strokeDashoffset={-row.offset} transform="rotate(-90 100 100)"><title>{row.category}: {fmt(row.amount)} ({row.pct.toFixed(1)}%)</title></circle>)}
+          <text x="100" y="94" textAnchor="middle" fontSize="10" fill="#b5c2d3" fontFamily="Inter">TOTAL EXPENSES</text>
+          <text x="100" y="115" textAnchor="middle" fontSize="21" fill="#e4c58a" fontWeight="700" fontFamily="Inter">{compactTotal}</text>
+        </svg>}
+        <div style={{ minWidth: 0, flex: "0 1 150px", overflowWrap: "anywhere" }}>
+          <div style={{ fontSize: 11, color: "#a6b4c6" }}>Total expenses</div>
+          <div style={{ fontSize: 15, fontWeight: 700, color: "#e2e8f0", margin: "3px 0 12px" }}>{fmt(total)}</div>
+          {valid && largest && <><div style={{ fontSize: 11, color: "#a6b4c6" }}>Largest category</div><div style={{ fontSize: 24, fontWeight: 700, color: largest.color, lineHeight: 1.3 }}>{largest.pct.toFixed(1)}%</div><div style={{ fontSize: 12, color: "#e2e8f0" }}>{largest.category}</div></>}
+        </div>
+      </div>
+      <div className="share-list">
+        {!valid && <p style={{ fontSize: 12, color: "#a6b4c6" }}>Percentage chart unavailable for non-positive totals or negative categories.</p>}
+        {valid && <div className="share-axis">{[0,25,50,75,100].map((tick) => <span key={tick}>{tick}%</span>)}</div>}
+        {rows.map((row) => <div key={row.category}>
+          <div className="share-label">
+            <span className="share-name"><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: 2, background: row.color, flexShrink: 0 }} /><span style={{ color: "#e2e8f0" }}>{row.category}</span></span>
+            <span className="share-values"><strong style={{ color: "#e2e8f0", fontWeight: 600 }}>{fmt(row.amount)}</strong>{valid && <span style={{ color: "#b5c2d3", minWidth: 42, textAlign: "right" }}>{row.pct.toFixed(1)}%</span>}</span>
+          </div>
+          {valid && <div className="share-track" style={{ marginTop: 5 }} role="img" aria-label={`${row.category}: ${row.pct.toFixed(1)}% of total expenses`}><div style={{ width: `${row.pct}%`, height: "100%", borderRadius: 4, background: row.color, transition: "width .4s" }} /></div>}
+        </div>)}
+      </div>
+    </div>}
+  </section>;
+}
+
 const TRUCK_CATEGORIES = ["Fuel", "Toll", "Repair", "Spare Parts", "Garage", "Other"];
 const OVERHEAD_CATEGORIES = ["Salary", "Office Rent", "Utilities", "Admin", "Tax", "Insurance", "Marketing", "Prepaid Spareparts - Non Operating", "Prepaid Garage - Non Operating", "Prepaid Others - Non Operating", "Other"];
 
@@ -1742,30 +1823,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
           </table>
         </div>
 
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Expense Breakdown</h3>
-          {(() => {
-            const entries = Object.entries(expByCategory);
-            const maxAmt = Math.max(...entries.map(([, a]) => a), 1);
-            return entries.map(([cat, amt]) => {
-              // Sqrt scale relative to max, same reasoning as the Expenses
-              // tab's chart: a linear scale lets one dominant category (e.g.
-              // Salary) stretch full-width while small categories vanish.
-              const barPct = Math.sqrt(amt) / Math.sqrt(maxAmt) * 100;
-              return (
-                <div key={cat} style={{ marginBottom: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 4 }}>
-                    <span style={{ color: CAT_COLOR[cat] || "rgba(255,255,255,0.45)" }}>{cat}</span>
-                    <span>{fmt(amt)}</span>
-                  </div>
-                  <div style={{ background: "rgba(255,255,255,0.08)", borderRadius: 2, height: 4 }}>
-                    <div style={{ width: `${barPct}%`, background: CAT_COLOR[cat] || "rgba(255,255,255,0.45)", height: 4, borderRadius: 2, transition: "width .5s" }} />
-                  </div>
-                </div>
-              );
-            });
-          })()}
-        </div>
+        <ExpenseBreakdownChart byCategory={expByCategory} title="Expense Breakdown" />
       </div>
 
       {/* Financing Summary */}
@@ -2238,29 +2296,6 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
   for (const e of dateFiltered) {
     byCategory[e.category] = (byCategory[e.category] || 0) + (Number(e.amount) || 0);
   }
-  const categoryEntries = Object.entries(byCategory).sort((a, b) => b[1] - a[1]);
-
-  // Build SVG pie chart data (cumulative angles)
-  const pieData = [];
-  let cumulative = 0;
-  for (const [cat, amt] of categoryEntries) {
-    const pct = grandTotal > 0 ? amt / grandTotal : 0;
-    const startAngle = cumulative * 2 * Math.PI;
-    cumulative += pct;
-    const endAngle = cumulative * 2 * Math.PI;
-    pieData.push({ category: cat, amount: amt, pct, startAngle, endAngle, color: CAT_COLOR[cat] || "#6b7280" });
-  }
-
-  // Helper: SVG arc path for pie slice
-  const arcPath = (startAngle, endAngle, r = 80, cx = 100, cy = 100) => {
-    const x1 = cx + r * Math.sin(startAngle);
-    const y1 = cy - r * Math.cos(startAngle);
-    const x2 = cx + r * Math.sin(endAngle);
-    const y2 = cy - r * Math.cos(endAngle);
-    const largeArc = endAngle - startAngle > Math.PI ? 1 : 0;
-    return `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
-  };
-
   const sourceFiltered = sourceFilter === "import"
     ? dateFiltered.filter((e) => e.source === "import")
     : sourceFilter === "manual"
@@ -2336,73 +2371,8 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
       </div>
 
 
-      {/* Pie Chart + Breakdown */}
-      {grandTotal > 0 && (
-        <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginBottom: 20 }}>
-          <h3 style={{ fontSize: 12, color: "#c8a86b", marginBottom: 16, textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700 }}>Expense Breakdown by Category</h3>
-          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "240px 1fr", gap: 30, alignItems: "center" }}>
-            {/* Pie chart */}
-            <div style={{ display: "flex", justifyContent: "center" }}>
-              <svg width="220" height="220" viewBox="0 0 200 200">
-                {pieData.length === 1 ? (
-                  <circle cx="100" cy="100" r="80" fill={pieData[0].color} />
-                ) : (
-                  pieData.map((slice, i) => (
-                    <path
-                      key={i}
-                      d={arcPath(slice.startAngle, slice.endAngle)}
-                      fill={slice.color}
-                      stroke="#162030"
-                      strokeWidth="1.5"
-                    >
-                      <title>{slice.category}: {fmt(slice.amount)} ({(slice.pct * 100).toFixed(1)}%)</title>
-                    </path>
-                  ))
-                )}
-                {/* Donut hole */}
-                <circle cx="100" cy="100" r="38" fill="#162030" />
-                <text x="100" y="95" textAnchor="middle" fontSize="9" fill="rgba(255,255,255,0.45)" fontFamily="Inter">TOTAL</text>
-                <text x="100" y="110" textAnchor="middle" fontSize="11" fill="#c8a86b" fontWeight="600" fontFamily="Inter">
-                  {grandTotal >= 1000000 ? `${(grandTotal / 1000000).toFixed(1)}M` : `${(grandTotal / 1000).toFixed(0)}K`}
-                </text>
-              </svg>
-            </div>
-
-            {/* Legend */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(() => {
-                const maxAmt = Math.max(...categoryEntries.map(([, a]) => a), 1);
-                return categoryEntries.map(([cat, amt], i) => {
-                  const pct = grandTotal > 0 ? (amt / grandTotal) * 100 : 0;
-                  // Bar width uses a sqrt scale relative to the largest category,
-                  // not a linear share of the total. A linear scale means one
-                  // dominant category (e.g. Salary at ~49% of total) stretches
-                  // nearly full-width while everything under ~5% becomes an
-                  // invisible sliver. Sqrt compresses that range so small
-                  // categories stay visibly present without changing the
-                  // actual displayed percentage (still % of total).
-                  const barPct = Math.sqrt(amt) / Math.sqrt(maxAmt) * 100;
-                  const color = CAT_COLOR[cat] || "#6b7280";
-                  return (
-                    <div key={cat} style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      <div style={{ width: 14, height: 14, background: color, borderRadius: 2, flexShrink: 0 }} />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
-                          <span style={{ color: "#e2e8f0" }}>{cat}</span>
-                          <span style={{ color, fontWeight: 600 }}>{fmt(amt)} <span style={{ color: "rgba(255,255,255,0.45)", fontWeight: 400 }}>({pct.toFixed(1)}%)</span></span>
-                        </div>
-                        <div style={{ background: "rgba(255,255,255,0.08)", height: 4, borderRadius: 2 }}>
-                          <div style={{ width: `${barPct}%`, background: color, height: 4, borderRadius: 2, transition: "width .4s" }} />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                });
-              })()}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Shared proportional expense breakdown */}
+      {grandTotal > 0 && <ExpenseBreakdownChart byCategory={byCategory} marginBottom={20} />}
 
       {/* Add Expense Form — only when open */}
       {showAddForm && (
