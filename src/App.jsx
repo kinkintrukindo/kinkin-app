@@ -66,9 +66,9 @@ function genId() {
 }
 
 function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768);
+  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 1024);
   useEffect(() => {
-    const handler = () => setIsMobile(window.innerWidth < 768);
+    const handler = () => setIsMobile(window.innerWidth < 1024);
     window.addEventListener("resize", handler);
     return () => window.removeEventListener("resize", handler);
   }, []);
@@ -794,6 +794,18 @@ const TABS = [
   { key: "settings",  label: "Settings",        short: "Opts" },
 ];
 
+function mobileNavigationGroups(tabs) {
+  return { primary: tabs.filter(t=>["dashboard","trips","expenses","kas"].includes(t.key)), more:tabs.filter(t=>!["dashboard","trips","expenses","kas"].includes(t.key)) };
+}
+function MobileNavigation({tab,onSelect}) {
+  const [open,setOpen]=useState(false);
+  const {primary,more}=mobileNavigationGroups(TABS);
+  const choose=key=>{setOpen(false);onSelect(key);};
+  return <nav className="mobile-navigation" aria-label="Admin navigation">
+    {open && <><button type="button" className="mobile-nav-backdrop" aria-label="Close more navigation" onClick={()=>setOpen(false)} /><div className="mobile-nav-menu" id="mobile-more-menu">{more.map(t=><button type="button" key={t.key} aria-current={tab===t.key?"page":undefined} onClick={()=>choose(t.key)}>{t.label}{tab===t.key?" ✓":""}</button>)}</div></>}
+    <div className="mobile-nav-items">{primary.map(t=><button type="button" key={t.key} aria-current={tab===t.key?"page":undefined} onClick={()=>choose(t.key)}>{t.label}</button>)}<button type="button" aria-expanded={open} aria-controls={open?"mobile-more-menu":undefined} data-active={more.some(t=>t.key===tab)?"true":undefined} onClick={()=>setOpen(v=>!v)}>{more.find(t=>t.key===tab)?.short||"More"} <span aria-hidden="true">{open?"▾":"▴"}</span></button></div>
+  </nav>;
+}
 function KinKinApp({ session, onSignOut, member }) {
   const storage = useRef(null);
   const [tab, setTab] = useState("dashboard");
@@ -1164,8 +1176,8 @@ function KinKinApp({ session, onSignOut, member }) {
       <input ref={globalFileRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handleGlobalImport} />
 
       {/* Header */}
-      <div style={{ background: "var(--nav)", borderBottom: "2px solid var(--gold)", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div className="admin-header" style={{ background: "var(--nav)", borderBottom: "2px solid var(--gold)", padding: isMobile ? "0 12px" : "0 24px", display: "flex", alignItems: "center", gap: isMobile ? 8 : 16, height: 56 }}>
+        <div className="admin-brand" style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <img src="/logo-light.png" alt="KinKin Logo" style={{ height: 40, width: 40, objectFit: "contain" }} />
           {isMobile ? (
             <div style={{ fontFamily: "Montserrat, sans-serif", fontSize: 14, color: "var(--ink)", fontWeight: 800, letterSpacing: 0.5 }}>KIN KIN TRUKINDO</div>
@@ -1207,19 +1219,11 @@ function KinKinApp({ session, onSignOut, member }) {
       </div>
 
       {/* Mobile bottom navigation */}
-      {isMobile && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--nav)", borderTop: "1px solid rgba(200,168,107,0.4)", display: "flex", zIndex: 500, paddingBottom: "env(safe-area-inset-bottom)" }}>
-          {TABS.map((t) => (
-            <button key={t.key} onClick={() => setTab(t.key)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "8px 2px 10px", background: "transparent", border: "none", borderTop: tab === t.key ? "2px solid var(--gold)" : "2px solid transparent", color: tab === t.key ? "var(--gold)" : "var(--faint)", fontFamily: "inherit" }}>
-              <span style={{ fontSize: 9, marginTop: 3, letterSpacing: 0.3, fontWeight: tab === t.key ? 600 : 400 }}>{t.short}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      {isMobile && <MobileNavigation tab={tab} onSelect={setTab} />}
 
       {/* Toast */}
       {toast && (
-        <div style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "var(--panel)" : "var(--panel)", border: `1px solid ${toast.type === "success" ? "var(--positive)" : "var(--negative)"}`, color: toast.type === "success" ? "var(--positive)" : "var(--negative)", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
+        <div className="admin-toast" role="status" style={{ position: "fixed", top: 70, right: 24, background: toast.type === "success" ? "var(--panel)" : "var(--panel)", border: `1px solid ${toast.type === "success" ? "var(--positive)" : "var(--negative)"}`, color: toast.type === "success" ? "var(--positive)" : "var(--negative)", padding: "10px 18px", borderRadius: 6, zIndex: 999, fontSize: 13, boxShadow: "0 4px 12px rgba(0,0,0,0.5)" }}>
           {toast.msg}
         </div>
       )}
@@ -1260,7 +1264,7 @@ function KinKinApp({ session, onSignOut, member }) {
             {paidBy === "main_cash" && <label className="imp-label">Existing cash payment ID<input aria-label={`Cash entry ID ${p.i + 1}`} placeholder="Matching cash-out entry ID" disabled={parsed.structured} value={e.cashEntryId || ""} onChange={(ev) => editExpense(p.i, { cashEntryId: ev.target.value })} /></label>}
           </article>;
         })}</div>;
-        return <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.78)", zIndex: 1000, display: "grid", placeItems: "center", padding: 12 }}>
+        return <div className="mobile-overlay" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.78)", zIndex: 1000, display: "grid", placeItems: "center", padding: 12 }}>
           <section className="import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
             <style>{`
               .import-dialog { width: 100%; max-width: 720px; max-height: 94vh; max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid color-mix(in srgb, var(--gold) 33%, transparent); border-radius: 14px; background: var(--panel); color: var(--ink); text-align: left; font-size: 13px; line-height: 1.5; box-shadow: 0 20px 70px #0008; }
@@ -1273,7 +1277,7 @@ function KinKinApp({ session, onSignOut, member }) {
               .import-dialog .imp-muted { color: var(--muted); font-size: 12px; }
               .import-dialog .imp-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: var(--muted); font-size: 11px; }
               .import-dialog .imp-steps strong { color: var(--gold-text); }
-              .import-dialog .imp-card { padding: 14px; border: 1px solid var(--rule); border-radius: 9px; background: #101b2a; display: grid; gap: 10px; min-width: 0; }
+              .import-dialog .imp-card { padding: 14px; border: 1px solid var(--rule); border-radius: 9px; background: var(--raised); display: grid; gap: 10px; min-width: 0; }
               .import-dialog .imp-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
               .import-dialog .imp-metric { background: var(--page); padding: 10px; border: 1px solid var(--rule); border-radius: 8px; min-width: 0; overflow-wrap: anywhere; }
               .import-dialog .imp-metric strong { display: block; font-size: 23px; line-height: 1.2; margin-top: 4px; font-variant-numeric: tabular-nums; }
@@ -1289,7 +1293,7 @@ function KinKinApp({ session, onSignOut, member }) {
               .import-dialog .imp-check { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
               .import-dialog .imp-check input { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--gold); }
               .import-dialog .imp-button { border: 1px solid var(--rule); background: transparent; color: var(--ink); padding: 10px 15px; border-radius: 7px; min-height: 42px; font-weight: 600; font-size: 13px; }
-              .import-dialog .imp-primary { background: var(--gold); color: var(--page); border-color: var(--gold); }
+              .import-dialog .imp-primary { background: var(--gold); color: var(--on-accent); border-color: var(--gold); }
               .import-dialog .imp-button:disabled { opacity: .45; cursor: not-allowed; }
               .import-dialog :is(button,input,select,textarea,summary):focus-visible { outline: 2px solid var(--gold-text); outline-offset: 2px; }
               .import-dialog .imp-table { width: 100%; min-width: 430px; border-collapse: collapse; font-size: 12px; }
@@ -1351,7 +1355,7 @@ function KinKinApp({ session, onSignOut, member }) {
 
       {/* Confirmation Modal — replaces window.confirm */}
       {confirmModal && (
-        <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+        <div className="mobile-overlay" style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.75)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
           <div style={{ background: "var(--panel)", border: "1px solid rgba(248,113,113,0.4)", borderRadius: 10, padding: 24, maxWidth: 480, width: "100%", boxShadow: "0 8px 32px rgba(0,0,0,0.2)" }}>
             <h3 style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--negative)", fontWeight: 700, marginBottom: 12 }}>
               {confirmModal.title}
@@ -1384,7 +1388,7 @@ function KinKinApp({ session, onSignOut, member }) {
       
 
       {deleteGuard && (
-        <div style={{ position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.8)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
+        <div className="mobile-overlay" style={{ position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.8)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
           <div style={{ background:"var(--panel)",border:"1px solid rgba(248,113,113,0.4)",borderRadius:10,padding:24,maxWidth:400,width:"100%",boxShadow:"0 8px 32px rgba(0,0,0,0.25)" }}>
             <h3 style={{ fontFamily:"'Newsreader',Georgia,serif",fontSize:16,color:"var(--negative)",fontWeight:700,marginBottom:10 }}>⚠ Confirm Deletion</h3>
             <p style={{ fontSize:13,color:"var(--muted)",marginBottom:16,lineHeight:1.5 }}>{deleteGuard.message}</p>
@@ -1412,7 +1416,7 @@ function KinKinApp({ session, onSignOut, member }) {
       )}
 
       <div className="workspace" style={{ padding: isMobile ? "16px 12px" : 24, paddingBottom: isMobile ? "calc(80px + env(safe-area-inset-bottom))" : 24 }}>
-        <div style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign Out</button><CustomerWebsiteLink /></div>
+        <div className="account-toolbar" style={{ display: "flex", gap: 16, alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 16 }}><AppearanceControl /><span className="account-email" style={{ fontSize: 12 }}>{session.user.email}</span><button disabled={saveStatus === "saving"} onClick={async () => { storage.current?.close(); await onSignOut(); }} style={{ cursor: "pointer", padding: "8px 12px" }}>Sign Out</button><CustomerWebsiteLink /></div>
         {tab === "dashboard" && <Dashboard trips={trips} expenses={expenses} kas={kas} trucks={trucks} totalRevenue={totalRevenue} totalExpenses={totalExpenses} truckOpsExpenses={truckOpsExpenses} overheadExpenses={overheadExpenses} tripCosts={tripCosts} grossProfit={grossProfit} netProfit={netProfit} kasBalance={kasBalance} totalCapitalInjected={totalCapitalInjected} totalLoanPrincipalRemaining={totalLoanPrincipalRemaining} totalAssetsValue={totalAssetsValue} loans={loans} loanPayments={loanPayments} assets={assets} loanMonthOverrides={loanMonthOverrides} setLoanMonthOverrides={setLoanMonthOverrides} globalFileRef={globalFileRef} importing={importing} />}
         {tab === "trips" && <Trips trips={trips} setTrips={setTrips} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
         {tab === "expenses" && <Expenses expenses={expenses} setExpenses={setExpenses} trucks={trucks} pettyHolders={pettyHolders} setPettyTopups={setPettyTopups} pettyTopups={pettyTopups} setKas={setKas} kas={kas} showToast={showToast} guardedDelete={guardedDelete} logActivity={logActivity} />}
@@ -1425,7 +1429,7 @@ function KinKinApp({ session, onSignOut, member }) {
 
       {/* ── GLOBAL FAB ── */}
       {!uploadModal && (
-        <div style={{ position:"fixed", bottom:isMobile?80:24, right:20, zIndex:900, display:"flex", flexDirection:"column-reverse", alignItems:"flex-end", gap:10 }}>
+        <div className={"admin-fab"+(fabOpen&&fabMode?" fab-form-open":"")} style={{ position:"fixed", bottom:isMobile?80:24, right:20, zIndex:900, display:"flex", flexDirection:"column-reverse", alignItems:"flex-end", gap:10 }}>
           {fabOpen && !fabMode && (
             <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:8, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", marginBottom:6 }}>
               {[
@@ -1434,19 +1438,19 @@ function KinKinApp({ session, onSignOut, member }) {
                 { key:"expense",  label:"Expense",   color:"var(--gold)" },
                 { key:"trip",     label:"New Trip",  color:"var(--blue)" },
               ].map(a => (
-                <div key={a.key} onClick={() => { setFabMode(a.key); setFabForm({ date: today(), amount: "", description: "", truck: localStorage.getItem("kkLastPlate")||"", type: a.key==="cash-in"?"in":"out" }); }}
-                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"var(--ink)" }}
+                <button type="button" key={a.key} onClick={() => { setFabMode(a.key); setFabForm({ date: today(), amount: "", description: "", truck: localStorage.getItem("kkLastPlate")||"", type: a.key==="cash-in"?"in":"out" }); }}
+                  style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 14px", borderRadius:6, cursor:"pointer", fontSize:12, fontWeight:600, color:"var(--ink)",background:"transparent",border:0,width:"100%",textAlign:"left" }}
                   onMouseEnter={e => e.currentTarget.style.background="rgba(var(--ink-rgb),0.05)"}
                   onMouseLeave={e => e.currentTarget.style.background="transparent"}
                 >
                   <div style={{ width:8, height:8, borderRadius:"50%", background:a.color, flexShrink:0 }}></div>
                   {a.label}
-                </div>
+                </button>
               ))}
             </div>
           )}
           {fabOpen && fabMode && (
-            <div style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
+            <div className="fab-form" style={{ background:"var(--panel)", border:"1px solid rgba(var(--ink-rgb),0.1)", borderRadius:10, padding:16, boxShadow:"0 8px 24px rgba(0,0,0,0.4)", width:300, marginBottom:6 }}>
               <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
                 <span style={{ fontFamily:"'Newsreader',Georgia,serif", fontSize:13, fontWeight:700, color:"var(--ink)" }}>
                   {fabMode==="cash-in"?"Cash In":fabMode==="cash-out"?"Cash Out":fabMode==="expense"?"Expense":"New Trip"}
@@ -1496,9 +1500,9 @@ function KinKinApp({ session, onSignOut, member }) {
               </div>
             </div>
           )}
-          <div onClick={() => { setFabOpen(!fabOpen); if(fabOpen){setFabMode(null);} }}
-            style={{ width:48, height:48, background:"var(--gold)", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"#fff", userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
-          >+</div>
+          <button type="button" className="fab-trigger" aria-label={fabOpen?"Close quick actions":"Open quick actions"} aria-expanded={fabOpen} onClick={() => { setFabOpen(!fabOpen); if(fabOpen){setFabMode(null);} }}
+            style={{ width:48, height:48, background:"var(--gold)", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", boxShadow:"0 4px 16px rgba(200,168,107,0.45)", fontSize:24, fontWeight:300, color:"var(--on-accent)", border:0, userSelect:"none", transition:"transform .15s", transform: fabOpen?"rotate(45deg)":"rotate(0deg)" }}
+          >+</button>
         </div>
       )}
     </div>
@@ -1820,8 +1824,10 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             {/* Breakdown popup */}
             {kpiPopup === k.label && (
               <div
+                className="kpi-breakdown"
+                role="region" aria-label={k.label+" breakdown"}
                 onClick={(e) => e.stopPropagation()}
-                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 0, width: "min(360px, 85vw)", boxShadow: "0 8px 32px rgba(0,0,0,0.7)" }}
+                style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 200, background: "var(--nav)", border: `1px solid color-mix(in srgb, ${k.color} 40%, transparent)`, borderRadius: 8, padding: "14px 16px", minWidth: 0, width: "min(360px, 85vw)", boxShadow: "0 8px 32px rgba(0,0,0,0.7)", maxHeight:"min(65vh,480px)",overflowY:"auto" }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                   <div style={{ fontSize: 11, color: k.color, fontWeight: 700, textTransform: "none", letterSpacing: 0.5 }}>{k.icon} {k.label}</div>
@@ -2162,7 +2168,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
       </div>
       {/* Trips Table */}
       <div style={{ background: "var(--panel)", border: "1px solid rgba(var(--ink-rgb),0.08)", borderRadius: 8, padding: 20, overflowX: "auto" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12, alignItems: "center",flexWrap:"wrap",gap:8 }}>
           <div>
             <h3 style={{ fontSize: 12, color: "var(--muted)", textTransform: "none", letterSpacing: 1 }}>Trip Records ({filteredTrips.length})</h3>
             <div style={{ fontSize: 10, color: "var(--faint)", marginTop: 2 }}>Duplicates detected by date + Container # — re-uploads safe</div>
@@ -2230,6 +2236,7 @@ function Trips({ trips, setTrips, showToast, guardedDelete, logActivity }) {
             })}
           </tbody>
         </table></div>
+        {editingId && <div className="trip-mobile"><section className="editorial-kpi mobile-trip-editor" aria-label="Edit Trip"><h3>Edit Trip</h3><div className="mobile-edit-fields">{[["date","Date","date"],["invNo","Invoice Number","text"],["destination","Destination","text"],["nopol","Truck Plate","text"],["contNo","Container Number","text"],["sangu","Driver Allowance (Rp)","number"],["lainLabel","Miscellaneous Description","text"],["lainAmt","Miscellaneous Amount (Rp)","number"],["jual","Invoiced Amount (Rp)","number"]].map(([key,label,type])=><label key={key}>{label}<input type={type} inputMode={type==="number"?"decimal":undefined} value={editForm[key]??""} onChange={e=>setEditForm(prev=>({...prev,[key]:e.target.value}))}/></label>)}</div><div className="trip-card-fields"><div><span className="editorial-caption">Total Cost</span><div>{fmt((Number(editForm.sangu)||0)+(Number(editForm.lainAmt)||0))}</div></div><div><span className="editorial-caption">Profit</span><div>{fmt((Number(editForm.jual)||0)-(Number(editForm.sangu)||0)-(Number(editForm.lainAmt)||0))}</div></div></div><div className="editorial-toolbar"><button type="button" className="editorial-button" onClick={cancelEdit}>Cancel</button><button type="button" className="editorial-button mobile-save" onClick={()=>saveEdit(editingId)}>Save Trip</button></div></section></div>}
         {!editingId && <div className="trip-mobile">{visibleTrips.map(t=><article key={t.id} className="editorial-kpi"><strong>{t.destination}</strong><div className="editorial-caption">{t.date} · {t.invNo || "No Invoice"} · {t.nopol}</div><div>{t.contNo || "No Container"}</div><div className="trip-card-fields">{[["Driver Allowance",t.sangu],["Miscellaneous",t.lainAmt],["Total Cost",t.total],["Invoiced",t.jual],["Profit",t.profit]].map(([label,amount])=><div key={label}><div className="editorial-caption">{label}</div><strong style={{color:label==="Profit"?(amount>=0?"var(--positive)":"var(--negative)"):"var(--ink)"}}>{fmt(amount)}</strong></div>)}</div>{t.lainLabel && <details><summary>Miscellaneous Details</summary>{t.lainLabel}</details>}<div className="editorial-toolbar"><button className="editorial-button" onClick={()=>startEdit(t)}>Edit</button><button className="editorial-button" onClick={()=>deleteTrip(t.id)}>Delete</button></div></article>)}</div>}
         {!visibleTrips.length && <p className="editorial-caption" style={{padding:20}}>No matching trips.</p>}
         <div className="editorial-toolbar" style={{justifyContent:"space-between"}}><span className="editorial-caption">{filteredTrips.length ? (currentPage-1)*pageSize+1 : 0}–{Math.min(currentPage*pageSize,filteredTrips.length)} of {filteredTrips.length}</span><div className="editorial-toolbar"><select aria-label="Trips per Page" disabled={!!editingId} value={pageSize} onChange={e=>{setPageSize(Number(e.target.value));resetPage();}}>{[25,50,100].map(n=><option key={n} value={n}>{n} / Page</option>)}</select><button className="editorial-button" disabled={currentPage<=1 || !!editingId} onClick={()=>setPage(currentPage-1)}>Previous</button><span>{currentPage} / {pageCount}</span><button className="editorial-button" disabled={currentPage>=pageCount || !!editingId} onClick={()=>setPage(currentPage+1)}>Next</button></div></div>
@@ -2577,7 +2584,7 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
           </div>
         </div>
         <div style={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 700 }}>
+        <table className="mobile-expense-table" role="table" style={{ width: "100%", fontSize: 12, borderCollapse: "collapse", minWidth: 700 }}>
           <thead>
             <tr style={{ color: "var(--muted)", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
               {["DATE", "TYPE", "CATEGORY", "DESCRIPTION", "TRUCK / VENDOR / HOLDER", "AMOUNT", ""].map((h) => (
@@ -2634,13 +2641,13 @@ function Expenses({ expenses, setExpenses, trucks, pettyHolders, setPettyTopups,
                       const isDriver = e.expenseType === "driver";
                       const isPetty = e.expenseType === "petty";
                       const bg = isDriver ? "rgba(var(--ink-rgb),0.06)" : isPetty ? "rgba(200,168,107,0.13)" : isOverhead ? "#7C8B6722" : "rgba(var(--ink-rgb),0.06)";
-                      const col = isDriver ? "var(--nav)" : isPetty ? "var(--gold)" : isOverhead ? "var(--muted)" : "var(--nav)";
+                      const col = isDriver ? "var(--ink)" : isPetty ? "var(--gold-text)" : isOverhead ? "var(--muted)" : "var(--ink)";
                       const label = isDriver ? "Driver" : isPetty ? "Petty Cash" : isOverhead ? "Overhead" : "Truck";
                       return <span className="tag" style={{ background: bg, color: col, border: `1px solid color-mix(in srgb, ${col} 27%, transparent)` }}>{label}</span>;
                     })()}
                   </td>
                   <td style={{ padding: "8px 8px" }}>
-                    <span className="tag" style={{ background: (CAT_COLOR[e.category] || "#6b7280") + "22", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid ${(CAT_COLOR[e.category] || "#6b7280")}44` }}>
+                    <span className="tag" style={{ background: "color-mix(in srgb, " + (CAT_COLOR[e.category] || "#6b7280") + " 13%, transparent)", color: CAT_COLOR[e.category] || "var(--muted)", border: `1px solid color-mix(in srgb, ${CAT_COLOR[e.category] || "#6b7280"} 27%, transparent)` }}>
                       {e.category}
                     </span>
                   </td>
@@ -4648,11 +4655,11 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     const isEmpty = (row) => row.every((c) => c === "" || c == null);
 
     return (
-      <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.88)", zIndex: 1200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
-        <div style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${color} 53%, transparent)`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
+      <div className="mobile-overlay" style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.88)", zIndex: 1200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+        <div className="report-preview" role="dialog" aria-modal="true" aria-label={title} style={{ background: "var(--page)", border: `1px solid color-mix(in srgb, ${color} 53%, transparent)`, borderRadius: 10, width: "100%", maxWidth: 900, maxHeight: "92vh", display: "flex", flexDirection: "column" }}>
 
           {/* Modal header */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
+          <div className="report-preview-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 24px", borderBottom: "1px solid rgba(var(--ink-rgb),0.08)" }}>
             <div>
               <div style={{ fontFamily: "'Newsreader', Georgia, serif", fontSize: 18, color: "var(--gold)", fontWeight: 700 }}>{title}</div>
               <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>Period: {periodLabel}</div>
@@ -4668,7 +4675,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           </div>
 
           {/* Table */}
-          <div style={{ overflowY: "auto", padding: "16px 24px", flex: 1 }}>
+          <div className="report-preview-scroll" tabIndex={0} aria-label="Scrollable report table" style={{ overflow:"auto",minHeight:0,padding: "16px 24px", flex: 1 }}>
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
               <tbody>
                 {rows.map((row, i) => {
@@ -5319,7 +5326,32 @@ function SetAccountPassword({ onComplete, onSignOut }) {
 function resolveAppearance(mode,hour){return mode==="dark"||(mode==="auto"&&(hour<6||hour>=18))?"dark":"light";}
 const AppearanceContext=createContext({mode:"auto",setMode:()=>{}});
 function AppearanceControl(){const {mode,setMode}=useContext(AppearanceContext);return <label style={{display:"inline-flex",alignItems:"center",gap:8,fontSize:13}}>Appearance <select aria-label="Appearance" style={{width:"auto"}} value={mode} onChange={e=>setMode(e.target.value)}><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>;}
+function mobileViewportMetrics(layoutHeight, visibleHeight, offsetTop, focused) {
+  const height=Math.max(0,Math.min(layoutHeight,visibleHeight||layoutHeight));
+  const top=Math.max(0,offsetTop||0);
+  const keyboard=!!focused && layoutHeight-height>120;
+  return {height,top,bottom:Math.max(0,layoutHeight-height-top),keyboard};
+}
+function useMobileViewport(){
+  useEffect(()=>{
+    const root=document.documentElement;
+    const viewport=window.visualViewport;
+    const update=()=>{
+      const focused=document.activeElement?.matches("input:not([type=checkbox]):not([type=radio]):not([type=file]),textarea,[contenteditable=true]");
+      const metrics=mobileViewportMetrics(window.innerHeight,viewport?.height||window.innerHeight,viewport?.offsetTop||0,focused);
+      root.style.setProperty("--kk-visible-height",metrics.height+"px");
+      root.style.setProperty("--kk-visible-top",metrics.top+"px");
+      root.style.setProperty("--kk-keyboard-bottom",metrics.bottom+"px");
+      root.dataset.kkKeyboard=metrics.keyboard?"open":"closed";
+    };
+    update();
+    viewport?.addEventListener("resize",update);viewport?.addEventListener("scroll",update);
+    window.addEventListener("resize",update);document.addEventListener("focusin",update);document.addEventListener("focusout",update);
+    return()=>{viewport?.removeEventListener("resize",update);viewport?.removeEventListener("scroll",update);window.removeEventListener("resize",update);document.removeEventListener("focusin",update);document.removeEventListener("focusout",update);delete root.dataset.kkKeyboard;["--kk-visible-height","--kk-visible-top","--kk-keyboard-bottom"].forEach(k=>root.style.removeProperty(k));};
+  },[]);
+}
 function EditorialAppearance({children}){
+ useMobileViewport();
  const [mode,setMode]=useState(()=>{try{const m=localStorage.getItem("kkAppearance");return ["auto","light","dark"].includes(m)?m:"auto";}catch{return "auto";}});
  const [hour,setHour]=useState(()=>new Date().getHours());
  useEffect(()=>{const update=()=>setHour(new Date().getHours());const timer=setInterval(update,15000);window.addEventListener("focus",update);document.addEventListener("visibilitychange",update);return()=>{clearInterval(timer);window.removeEventListener("focus",update);document.removeEventListener("visibilitychange",update);};},[]);
@@ -5385,7 +5417,95 @@ function EditorialAppearance({children}){
  .kk-editorial .kinkin-auth h2{font-size:25px!important}
  @media(max-width:767px){.kk-editorial .dashboard-kpis,.kk-editorial .ratio-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.kk-editorial .editorial-kpi{padding:12px}.kk-editorial .editorial-section{padding:14px}.kk-editorial .editorial-line{grid-template-columns:minmax(0,1fr) auto;gap:5px 8px}.kk-editorial .financial-health .editorial-line>span:nth-child(2){grid-row:2;grid-column:1/-1}.kk-editorial .revenue-legend .editorial-line>span:last-child{grid-column:2;text-align:right}.kk-editorial .dashboard-kpi .editorial-number{font-size:22px!important}}
 
- @media(max-width:767px){.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kk-editorial .trip-mobile{display:grid;gap:10px}.kk-editorial .trip-table-wrap:not(.editing){display:none}}
+ @media(max-width:767px){.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}}
+
+ /* Mobile browser layout: iOS Safari, Android Chrome and tablet portrait. */
+ .kk-editorial{min-height:100svh;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+ .kk-editorial .admin-header{height:auto!important;min-height:56px;padding-top:env(safe-area-inset-top,0px)!important;padding-left:max(12px,env(safe-area-inset-left,0px))!important;padding-right:max(12px,env(safe-area-inset-right,0px))!important}
+ .kk-editorial .admin-brand{min-width:0;flex-shrink:0}
+ .kk-editorial .admin-brand img{flex-shrink:0}
+ .kk-editorial .workspace,.kk-editorial .workspace>div,.kk-editorial .workspace div[style*="display: grid"]>*{min-width:0}
+ .kk-editorial .workspace div[style*="overflow-x: auto"],.kk-editorial .trip-table-wrap,.kk-editorial .report-preview-scroll{max-width:100%;-webkit-overflow-scrolling:touch}
+ .kk-editorial .kpi-breakdown{overscroll-behavior:contain}
+ .kk-editorial .dashboard-kpi:nth-child(3n) .kpi-breakdown{left:auto!important;right:0}
+ .kk-editorial .account-email{overflow-wrap:anywhere;min-width:0}
+ .kk-editorial .mobile-navigation{display:none}
+ .kk-editorial .fab-form{max-width:100%;overflow:auto}
+ .kk-editorial .report-preview-scroll{overflow:auto!important}
+ .kk-editorial .report-preview-header{flex-wrap:wrap;gap:10px}
+ .kk-editorial .report-preview-header>div{min-width:0;flex-wrap:wrap}
+ .kk-editorial .mobile-overlay>div,.kk-editorial .mobile-overlay>section{min-width:0;max-width:100%}
+ .kk-editorial .mobile-save{background:var(--positive);color:var(--on-solid)}
+ .kk-editorial .mobile-edit-fields{display:grid;gap:12px}
+ .kk-editorial .mobile-edit-fields label{display:grid;gap:5px;font-size:14px;color:var(--muted)}
+ @media(max-width:1023px){
+   .kk-editorial .workspace{padding-left:max(12px,env(safe-area-inset-left,0px))!important;padding-right:max(12px,env(safe-area-inset-right,0px))!important;padding-bottom:calc(128px + env(safe-area-inset-bottom,0px))!important}
+   .kk-editorial .admin-brand{flex-shrink:1;gap:7px!important}
+   .kk-editorial .admin-brand>div{min-width:0;overflow-wrap:anywhere}
+   .kk-editorial .admin-brand>div:last-child{flex-shrink:0;margin-left:0!important}
+   .kk-editorial .account-toolbar{gap:8px!important;justify-content:space-between!important}
+   .kk-editorial .account-email{order:-1;flex:1 1 100%}
+   .kk-editorial :is(input:not([type=checkbox]):not([type=radio]):not([type=file]),select,textarea){font-size:16px!important;min-height:44px;min-width:0;max-width:100%;scroll-margin-block:24px}
+   .kk-editorial input[type=date],.kk-editorial input[type=month]{-webkit-appearance:none;appearance:none;display:block;min-inline-size:0;text-align:left}
+   .kk-editorial input::-webkit-date-and-time-value{text-align:left;min-height:1.2em}
+   .kk-editorial button{min-height:44px;min-width:44px;touch-action:manipulation;white-space:normal}
+   .kk-editorial .editorial-toolbar{gap:8px}
+   .kk-editorial .editorial-toolbar>input{flex-basis:100%!important;width:100%!important}
+   .kk-editorial .editorial-toolbar>select{flex:1 1 120px}
+   .kk-editorial .mobile-navigation{display:block;position:fixed;bottom:0;left:0;right:0;z-index:500;padding:0 max(6px,env(safe-area-inset-right,0px)) env(safe-area-inset-bottom,0px) max(6px,env(safe-area-inset-left,0px));background:var(--nav);border-top:1px solid var(--gold)}
+   .kk-editorial .mobile-nav-items{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));position:relative;z-index:2;background:var(--nav)}
+   .kk-editorial .mobile-nav-items button{min-width:0;min-height:56px;border:0;border-top:3px solid transparent;background:transparent;color:var(--muted);font-size:12px;padding:4px 2px;line-height:1.15}
+   .kk-editorial .mobile-nav-items button[aria-current=page],.kk-editorial .mobile-nav-items button[data-active=true]{color:var(--ink);border-top-color:var(--gold);font-weight:700}
+   .kk-editorial .mobile-nav-backdrop{position:fixed;inset:0;background:#0005;border:0;z-index:0}
+   .kk-editorial .mobile-nav-menu{position:absolute;bottom:calc(100% + 8px);right:max(10px,env(safe-area-inset-right,0px));width:min(280px,calc(100% - 20px));background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:6px;z-index:1;box-shadow:0 8px 24px #0004;max-height:calc(var(--kk-visible-height,100vh) - 90px);overflow:auto}
+   .kk-editorial .mobile-nav-menu button{display:block;width:100%;text-align:left;border:0;background:transparent;color:var(--ink);padding:10px 14px;font-size:16px}
+   .kk-editorial .mobile-nav-menu button[aria-current=page]{background:var(--raised);font-weight:700}
+   .kk-editorial .admin-fab{bottom:calc(70px + env(safe-area-inset-bottom,0px))!important;right:max(12px,env(safe-area-inset-right,0px))!important;max-width:calc(100% - 24px)}
+   .kk-editorial .fab-form{width:min(340px,calc(100vw - 24px))!important;max-height:calc(var(--kk-visible-height,100vh) - 155px)}
+   html[data-kk-keyboard=open] .mobile-navigation,html[data-kk-keyboard=open] .admin-fab:not(.fab-form-open){visibility:hidden}
+   html[data-kk-keyboard=open] .admin-fab.fab-form-open{bottom:calc(var(--kk-keyboard-bottom,0px) + 8px)!important}
+   html[data-kk-keyboard=open] .fab-form-open .fab-trigger{display:none!important}
+   html[data-kk-keyboard=open] .fab-form{max-height:calc(var(--kk-visible-height,100vh) - 20px)}
+   .kk-editorial .admin-toast{top:max(12px,env(safe-area-inset-top,0px))!important;right:12px!important;left:12px;overflow-wrap:anywhere}
+   .kk-editorial .mobile-overlay{top:var(--kk-visible-top,0px)!important;bottom:auto!important;height:var(--kk-visible-height,100vh);padding:max(8px,env(safe-area-inset-top,0px)) max(8px,env(safe-area-inset-right,0px)) max(8px,env(safe-area-inset-bottom,0px)) max(8px,env(safe-area-inset-left,0px))!important;overflow:auto}
+   .kk-editorial .mobile-overlay>div,.kk-editorial .mobile-overlay>section{max-height:100%!important;overflow:auto;overscroll-behavior:contain}
+   .kk-editorial .mobile-overlay .import-dialog,.kk-editorial .mobile-overlay .report-preview{overflow:hidden}
+   .kk-editorial .report-preview-header{padding:12px!important}
+   .kk-editorial .report-preview-scroll{padding:12px!important}
+   .kk-editorial .report-preview-scroll table{min-width:480px}
+   .kk-editorial .import-dialog .imp-header,.kk-editorial .import-dialog .imp-footer{flex-shrink:0;padding:10px!important}
+   .kk-editorial .import-dialog .imp-body{overscroll-behavior:contain}
+   .kk-editorial .kpi-breakdown{position:fixed!important;top:var(--kk-visible-top,0px)!important;bottom:0;left:0!important;right:0!important;margin:auto;width:min(92vw,480px)!important;height:max-content;max-height:calc(var(--kk-visible-height,100vh) - 32px)!important;z-index:600!important;overflow:auto}
+   .kk-editorial .trip-mobile{display:grid;gap:10px}
+   .kk-editorial .trip-table-wrap,.kk-editorial .trip-table-wrap.editing{display:none!important}
+   .kk-editorial .workspace table:not(.mobile-expense-table) td{overflow-wrap:anywhere}
+   .kk-editorial .workspace div[style*="grid-template-columns: repeat(auto-fit"]{grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr))!important}
+   .kk-editorial .workspace div[style*="grid-template-columns: 1fr 1fr"]{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+   .kk-editorial .workspace div[style*="display: flex"][style*="justify-content: space-between"]{flex-wrap:wrap;gap:8px}
+ }
+ @media(max-width:767px){
+   .kk-editorial .dashboard-kpis,.kk-editorial .ratio-grid,.kk-editorial .editorial-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+   .kk-editorial .dashboard-kpi{padding:12px!important}
+   .kk-editorial .editorial-number{font-size:clamp(19px,5vw,24px)!important}
+   .kk-editorial .workspace div[style*="grid-template-columns: 1fr 1fr"]{grid-template-columns:minmax(0,1fr)!important}
+   .kk-editorial .mobile-expense-table{display:block;min-width:0!important;width:100%}
+   .kk-editorial .mobile-expense-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+   .kk-editorial .mobile-expense-table tbody{display:grid;gap:12px}
+   .kk-editorial .mobile-expense-table tr{display:grid;border:1px solid var(--rule)!important;border-radius:6px;padding:10px;min-width:0}
+   .kk-editorial .mobile-expense-table td{display:grid;grid-template-columns:minmax(0,85px) minmax(0,1fr);gap:8px;align-items:center;white-space:normal!important;text-align:left!important;padding:5px 0!important;overflow-wrap:anywhere;min-width:0}
+   .kk-editorial .mobile-expense-table td::before{font-size:12px;color:var(--muted)}
+   .kk-editorial .mobile-expense-table td:nth-child(1)::before{content:"Date"}
+   .kk-editorial .mobile-expense-table td:nth-child(2)::before{content:"Type"}
+   .kk-editorial .mobile-expense-table td:nth-child(3)::before{content:"Category"}
+   .kk-editorial .mobile-expense-table td:nth-child(4)::before{content:"Description"}
+   .kk-editorial .mobile-expense-table td:nth-child(5)::before{content:"Truck / Vendor"}
+   .kk-editorial .mobile-expense-table td:nth-child(6)::before{content:"Amount"}
+   .kk-editorial .mobile-expense-table td:nth-child(7){display:flex;flex-wrap:wrap;gap:6px;border-top:1px solid var(--rule);margin-top:5px}
+   .kk-editorial .mobile-expense-table td:nth-child(7) button{font-size:13px}
+ }
+ @media(max-width:360px){.kk-editorial .mobile-nav-items button{font-size:11px}.kk-editorial .editorial-number{font-size:19px!important}.kk-editorial .operational-summary{grid-template-columns:1fr}.kk-editorial .admin-brand>div{font-size:12px!important}}
+ @media(max-height:450px) and (max-width:1023px){.kk-editorial .mobile-overlay .imp-header,.kk-editorial .mobile-overlay .imp-footer{padding:6px!important}.kk-editorial .mobile-overlay .imp-steps{display:none}.kk-editorial .fab-form{max-height:calc(var(--kk-visible-height,100vh) - 100px)}}
+
  `}</style>{children}</div></AppearanceContext.Provider>;
 }
 export default function App() {return <EditorialAppearance><AuthenticatedApp /></EditorialAppearance>;}
