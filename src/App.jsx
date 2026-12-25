@@ -15,7 +15,51 @@ const supabase = createClient(
 const fmt = (n) =>
   new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(n || 0);
 
-const today = () => new Date().toISOString().slice(0, 10);
+function localDateKey(d = new Date()) {
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+}
+const today = () => localDateKey();
+function reportPeriodBounds(key, now = new Date()) {
+  const y = now.getFullYear(), m = now.getMonth(), end = localDateKey(now);
+  const date = (year, month, day) => localDateKey(new Date(year, month, day));
+  if (key === "thisMonth") return { from: date(y,m,1), to: end };
+  if (key === "lastMonth") return { from: date(y,m-1,1), to: date(y,m,0) };
+  if (key === "thisQuarter") return { from: date(y,Math.floor(m/3)*3,1), to: end };
+  if (key === "ytd") return { from: date(y,0,1), to: end };
+  if (key === "lastYear") return { from: date(y-1,0,1), to: date(y-1,11,31) };
+  return { from: "", to: "" };
+}
+function recordedCashSummary(kas, from, to) {
+  const valid = (k) => /^\d{4}-\d{2}-\d{2}$/.test(k.date || "") && ["in","out"].includes(k.type) && Number.isFinite(Number(k.amount)) && Number(k.amount) >= 0;
+  const dated = kas.filter(valid);
+  const signed = (k) => (k.type === "in" ? 1 : -1) * Number(k.amount);
+  const opening = from ? dated.filter(k => k.date < from).reduce((n,k) => n+signed(k),0) : 0;
+  const period = dated.filter(k => (!from || k.date >= from) && (!to || k.date <= to));
+  const inflows = period.filter(k => k.type === "in").reduce((n,k) => n+Number(k.amount),0);
+  const outflows = period.filter(k => k.type === "out").reduce((n,k) => n+Number(k.amount),0);
+  return { opening, inflows, outflows, net: inflows-outflows, closing: opening+inflows-outflows, excluded: kas.length-dated.length };
+}
+function recordedPosition(assets, capital, loans, loanPayments, kas, asOf) {
+  const through = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "") && d <= asOf;
+  const cash = recordedCashSummary(kas,"",asOf);
+  const fleetCost = assets.filter(a => through(a.purchaseDate)).reduce((n,a) => n+Number(a.purchasePrice || 0),0);
+  const ownerCapital = capital.filter(c => c.type === "capital" && through(c.date)).reduce((n,c) => n+Number(c.amount || 0),0);
+  const activeLoans = loans.filter(l => through(l.startDate));
+  const loanRecorded = activeLoans.reduce((n,l) => n+Number(l.principal || 0),0);
+  const loanInstallments = loanPayments.filter(p => through(p.date) && activeLoans.some(l => l.id === p.loanId)).reduce((n,p) => n+Number(p.amount || 0),0);
+  return { cash: cash.closing, fleetCost, ownerCapital, loanRecorded, loanInstallments, excludedCash: cash.excluded };
+}
+function scheduledLoanMonth(loan, key) {
+  const start = (loan.startDate || "").slice(0,7);
+  if (!/^\d{4}-\d{2}$/.test(start) || start > key) return false;
+  const [y,m] = start.split("-").map(Number), [ky,km] = key.split("-").map(Number);
+  const elapsed = (ky-y)*12+km-m, term = Number(loan.termMonths);
+  return !(Number.isFinite(term) && term > 0 && elapsed >= term);
+}
+function perTripMetrics(revenue, profit, trips) {
+  return { revenuePerTrip: trips.length ? revenue/trips.length : null, profitPerTrip: trips.length ? profit/trips.length : null };
+}
+
 
 function genId() {
   return Math.random().toString(36).slice(2, 9);
@@ -1057,7 +1101,7 @@ function KinKinApp({ session, onSignOut, member }) {
   const truckOpsExpenses = expenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const overheadExpenses = expenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const tripCosts = trips.reduce((s, t) => s + t.total, 0);
-  const grossProfit = trips.reduce((s, t) => s + t.profit, 0);
+  const grossProfit = totalRevenue - tripCosts;
   const netProfit = grossProfit - totalExpenses;
   const kasBalance = kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0);
 
@@ -1481,7 +1525,7 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
 
   // Default set of loans for a month if the user hasn't manually overridden it.
   const defaultLoanIdsForMonth = (key) =>
-    loans.filter((l) => l.startDate && monthKey(l.startDate) <= key).map((l) => l.id);
+    loans.filter((l) => scheduledLoanMonth(l, key)).map((l) => l.id);
 
   const effectiveLoanIdsForMonth = (key) => loanMonthOverrides[key] ?? defaultLoanIdsForMonth(key);
 
@@ -1532,8 +1576,9 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
       {editingMonth && <div onClick={() => setEditingMonth(null)} style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 199 }} />}
 
       <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>
-        Operational Profit by Month
+        Operational Performance
       </h3>
+      <p style={{ fontSize: 12, color: "rgba(255,255,255,0.45)", marginBottom: 12 }}>Scheduled installments, not verified debt balances. Fleet surplus and coverage exclude overhead and are not accounting profit or formal DSCR. Monthly overrides remain available.</p>
       {monthlyRows.length === 0 ? (
         <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>No trips or expenses recorded yet.</div>
       ) : (
@@ -1544,8 +1589,8 @@ function OperationalProfitTable({ trips, expenses, loans, assets, loanMonthOverr
               <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>TRIP GROSS PROFIT</th>
               <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>TRUCK ADDITIONAL EXPENSES</th>
               <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>LOAN OBLIGATIONS</th>
-              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>DSCR</th>
-              <th style={{ textAlign: "right", padding: "6px 0 6px 10px", fontSize: 11, letterSpacing: 0.5 }}>OPERATIONAL PROFIT</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Coverage Proxy</th>
+              <th style={{ textAlign: "right", padding: "6px 0 6px 10px", fontSize: 11, letterSpacing: 0.5 }}>Fleet Surplus After Debt Service</th>
             </tr>
           </thead>
           <tbody>
@@ -1720,16 +1765,16 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
             })(),
           },
           {
-            label: "Net Profit", value: fmt(netProfit), color: netProfit >= 0 ? "#34d399" : "#f87171", icon: "◉",
+            label: "Recorded Profit", value: fmt(netProfit), color: netProfit >= 0 ? "#34d399" : "#f87171", icon: "◉",
             breakdown: [
               ["Revenue", fmt(totalRevenue)],
               ["− Trip costs (COGS)", fmt(-tripCosts)],
               ["= Gross Profit", fmt(grossProfit)],
               ["− Truck Ops Expenses", fmt(-truckOpsExpenses)],
-              ["= Operating Profit", fmt(grossProfit - truckOpsExpenses)],
+              ["= Fleet Operating Profit", fmt(grossProfit - truckOpsExpenses)],
               ["− Overhead (SG&A)", fmt(-overheadExpenses)],
               ["─────────", ""],
-              ["NET PROFIT", fmt(netProfit)],
+              ["Recorded Profit", fmt(netProfit)],
             ],
           },
           {
@@ -1807,7 +1852,7 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
                 <th style={{ textAlign: "left", padding: "6px 0" }}>PLATE</th>
                 <th style={{ textAlign: "right", padding: "6px 0" }}>TRIPS</th>
                 <th style={{ textAlign: "right", padding: "6px 0" }}>REVENUE</th>
-                <th style={{ textAlign: "right", padding: "6px 0" }}>NET PROFIT</th>
+                <th style={{ textAlign: "right", padding: "6px 0" }}>Recorded Truck Profit</th>
               </tr>
             </thead>
             <tbody>
@@ -1829,12 +1874,12 @@ function Dashboard({ trips, expenses, trucks, totalRevenue, grossProfit, netProf
       {/* Financing Summary */}
       {(totalCapitalInjected > 0 || totalAssetsValue > 0) && (
         <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 20, marginTop: 20 }}>
-          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Capital & Fleet Position</h3>
+          <h3 style={{ fontSize: 13, color: "#c8a86b", marginBottom: 14, letterSpacing: 1, textTransform: "uppercase" }}>Capital & Fleet Position</h3><p style={{fontSize:12,marginBottom:12}}>Loan balances are estimates based on recorded installments; principal and interest are not reconciled.</p>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14 }}>
             <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OWNER CAPITAL</div><div style={{ fontSize: 15, color: "#34d399" }}>{fmt(totalCapitalInjected)}</div></div>
             
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>LOAN PRINCIPAL REMAINING</div><div style={{ fontSize: 15, color: "#f87171" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
-            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>TOTAL ASSETS</div><div style={{ fontSize: 15, color: "#c8a86b" }}>{fmt(totalAssetsValue)}</div></div>
+            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Estimated Loan Balance</div><div style={{ fontSize: 15, color: "#f87171" }}>{fmt(totalLoanPrincipalRemaining)}</div></div>
+            <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Fleet Purchase Cost</div><div style={{ fontSize: 15, color: "#c8a86b" }}>{fmt(totalAssetsValue)}</div></div>
             <div><div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>ACTIVE LOANS</div><div style={{ fontSize: 15, color: "#a78bfa" }}>{loans.filter((l) => { const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((s, p) => s + (Number(p.amount) || 0), 0); return paid < l.principal; }).length} / {loans.length}</div></div>
           </div>
         </div>
@@ -3903,13 +3948,12 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
   const isMobile = useIsMobile();
   const [chartGranularity, setChartGranularity] = useState("monthly"); // weekly | monthly | quarterly | yearly
-  const [activeMetrics, setActiveMetrics] = useState(["gpPct", "netPct", "debtToAsset"]);
+  const [activeMetrics, setActiveMetrics] = useState(["gpPct", "netPct"]);
   const [activeAbsMetrics, setActiveAbsMetrics] = useState(["netRevenue", "grossProfitAbs"]);
 
   // ── Cumulative balance sheet figures (always all-time) ────────────────────
-  const totalDebt = totalLoanPrincipalRemaining;
-  const totalAssets = totalAssetsValue + Math.max(0, fKasBalance);
-  const totalEquity = totalCapitalInjected - totalDebt;
+  // Formal ratios require a reconciled balance sheet and principal/interest split.
+  const debtToAsset = null, debtToEquity = null, currentRatio = null;
 
   // ── Ratio computations (for selected period) ──────────────────────────────
   const gpPct       = fTotalRevenue > 0 ? (fGrossProfit / fTotalRevenue) * 100 : null;
@@ -3917,12 +3961,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
   const opPct       = fTotalRevenue > 0 ? ((fGrossProfit - fTruckOpsExpenses) / fTotalRevenue) * 100 : null;
   const cogs_pct    = fTotalRevenue > 0 ? (fTripCosts / fTotalRevenue) * 100 : null;
   const opex_pct    = fTotalRevenue > 0 ? ((fTruckOpsExpenses + fOverheadExpenses) / fTotalRevenue) * 100 : null;
-  const debtToAsset = totalAssets > 0 ? (totalDebt / totalAssets) * 100 : null;
-  const debtToEquity = totalEquity !== 0 ? (totalDebt / Math.abs(totalEquity)) * 100 : null;
-  const currentRatio = fTruckOpsExpenses + fOverheadExpenses > 0
-    ? fKasBalance / (fTruckOpsExpenses + fOverheadExpenses) : null;
-  const revenuePerTrip = trips.length > 0 ? fTotalRevenue / trips.filter(t => t.jual > 0).length : null;
-  const profitPerTrip  = trips.length > 0 ? fNetProfit / trips.filter(t => t.jual > 0).length : null;
+  const { revenuePerTrip, profitPerTrip } = perTripMetrics(fTotalRevenue, fNetProfit, trips);
 
   // ── Build time-series data from ALL trips + expenses ─────────────────────
   const buildTimeSeries = () => {
@@ -3930,17 +3969,19 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
     const getBucket = (dateStr) => {
       if (!dateStr) return null;
-      const d = new Date(dateStr);
+      const d = new Date(dateStr + "T00:00:00Z");
       if (isNaN(d)) return null;
       if (chartGranularity === "weekly") {
         // ISO week: year-W##
-        const jan1 = new Date(d.getFullYear(), 0, 1);
-        const week = Math.ceil(((d - jan1) / 86400000 + jan1.getDay() + 1) / 7);
-        return `${d.getFullYear()}-W${String(week).padStart(2, "0")}`;
+        const thursday = new Date(d);
+        thursday.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+        const jan1 = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 1));
+        const week = Math.ceil(((thursday - jan1) / 86400000 + 1) / 7);
+        return `${thursday.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
       }
-      if (chartGranularity === "monthly")   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
-      if (chartGranularity === "quarterly") return `${d.getFullYear()}-Q${Math.floor(d.getMonth()/3)+1}`;
-      if (chartGranularity === "yearly")    return `${d.getFullYear()}`;
+      if (chartGranularity === "monthly")   return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,"0")}`;
+      if (chartGranularity === "quarterly") return `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth()/3)+1}`;
+      if (chartGranularity === "yearly")    return `${d.getUTCFullYear()}`;
       return null;
     };
 
@@ -3958,7 +3999,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       if (!bk) continue;
       if (!buckets[bk]) buckets[bk] = { period: bk, revenue: 0, cogs: 0, truckOps: 0, overhead: 0 };
       if ((e.expenseType || "truck") === "truck") buckets[bk].truckOps += e.amount || 0;
-      else buckets[bk].overhead += e.amount || 0;
+      else if (e.expenseType === "overhead") buckets[bk].overhead += Number(e.amount) || 0;
     }
 
     return Object.values(buckets)
@@ -3973,10 +4014,10 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
           grossProfit: gp,
           operatingProfit: op,
           netProfit: net,
-          gpPct:        b.revenue > 0 ? +((gp / b.revenue) * 100).toFixed(1) : 0,
-          netPct:       b.revenue > 0 ? +((net / b.revenue) * 100).toFixed(1) : 0,
-          opPct:        b.revenue > 0 ? +((op / b.revenue) * 100).toFixed(1) : 0,
-          opexPct:      b.revenue > 0 ? +((total_exp / b.revenue) * 100).toFixed(1) : 0,
+          gpPct:        b.revenue > 0 ? +((gp / b.revenue) * 100).toFixed(1) : null,
+          netPct:       b.revenue > 0 ? +((net / b.revenue) * 100).toFixed(1) : null,
+          opPct:        b.revenue > 0 ? +((op / b.revenue) * 100).toFixed(1) : null,
+          opexPct:      b.revenue > 0 ? +((total_exp / b.revenue) * 100).toFixed(1) : null,
           // Absolute series for secondary Y-axis (in millions for readability)
           netRevenue:   +(b.revenue / 1000000).toFixed(2),
           grossProfitAbs: +(gp / 1000000).toFixed(2),
@@ -3989,13 +4030,13 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
   // ── Metric config ─────────────────────────────────────────────────────────
   const METRIC_CONFIG = [
     { key: "gpPct",    label: "Gross Profit %",    color: "#34d399", unit: "%", ideal: "> 30%",  good: v => v >= 30,  yAxisId: "left" },
-    { key: "opPct",    label: "Operating Margin %", color: "#60a5fa", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
-    { key: "netPct",   label: "Net Margin %",       color: "#a78bfa", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
+    { key: "opPct",    label: "Fleet Operating Margin %", color: "#60a5fa", unit: "%", ideal: "> 20%",  good: v => v >= 20, yAxisId: "left" },
+    { key: "netPct",   label: "Recorded Margin %",       color: "#a78bfa", unit: "%", ideal: "> 15%",  good: v => v >= 15, yAxisId: "left" },
     { key: "opexPct",  label: "OpEx / Revenue %",   color: "#f59e0b", unit: "%", ideal: "< 50%",  good: v => v <= 50, yAxisId: "left" },
   ];
 
   const ABS_METRIC_CONFIG = [
-    { key: "netRevenue",     label: "Net Revenue (M)",    color: "#60a5fa", unit: "M" },
+    { key: "netRevenue",     label: "Invoiced Revenue (M)",    color: "#60a5fa", unit: "M" },
     { key: "grossProfitAbs", label: "Gross Profit (M)",   color: "#34d399", unit: "M" },
   ];
 
@@ -4017,7 +4058,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       formula: "Gross Profit / Revenue",
     },
     {
-      label: "Operating Margin",
+      label: "Fleet Operating Margin",
       value: opPct,
       unit: "%",
       ideal: "> 20%",
@@ -4027,17 +4068,17 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       formula: "(GP − Truck Ops) / Revenue",
     },
     {
-      label: "Net Profit Margin",
+      label: "Recorded Profit Margin",
       value: netPct,
       unit: "%",
       ideal: "> 15%",
       good: v => v >= 15,
       color: "#a78bfa",
-      desc: "What you actually keep after all costs",
+      desc: "Recorded revenue less recorded trip, fleet and overhead costs",
       formula: "Net Profit / Revenue",
     },
     {
-      label: "COGS %",
+      label: "Direct Trip Cost Ratio",
       value: cogs_pct,
       unit: "%",
       ideal: "< 60%",
@@ -4069,14 +4110,14 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       cumulative: true,
     },
     {
-      label: "Liquidity Ratio",
+      label: "Current Ratio",
       value: currentRatio,
       unit: "x",
       ideal: "> 1.5x",
       good: v => v >= 1.5,
       color: "#06b6d4",
-      desc: "Cash on hand vs monthly operating costs",
-      formula: "Cash Balance / Monthly OpEx",
+      desc: "Requires current assets and current liabilities",
+      formula: "Current Assets / Current Liabilities",
       cumulative: true,
     },
     {
@@ -4096,13 +4137,13 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
       ideal: "maximise",
       good: v => v > 0,
       color: "#34d399",
-      desc: "Average net profit per delivery",
+      desc: "Recorded profit per trip",
       formula: "Net Profit / # Trips",
     },
   ];
 
   const fmtVal = (v, unit) => {
-    if (v === null || isNaN(v)) return "N/A";
+    if (v === null || !Number.isFinite(v)) return "N/A";
     if (unit === "Rp") return fmt(Math.round(v));
     if (unit === "x") return `${v.toFixed(2)}x`;
     return `${v.toFixed(1)}%`;
@@ -4123,7 +4164,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
         <div style={{ color: "#c8a86b", fontWeight: 700, marginBottom: 6 }}>{label}</div>
         {payload.map((p, i) => {
           const isAbs = ABS_METRIC_CONFIG.some(m => m.key === p.dataKey);
-          const displayVal = isAbs ? `${p.value?.toFixed(2)}M` : `${p.value?.toFixed(1)}%`;
+          const displayVal = p.value == null ? "N/A" : isAbs ? `${p.value?.toFixed(2)}M` : `${p.value?.toFixed(1)}%`;
           return (
             <div key={i} style={{ color: p.color, marginBottom: 2 }}>
               {p.name}: <strong>{displayVal}</strong>
@@ -4142,7 +4183,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
             <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
               Business Metrics
             </h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>Ratios for {periodLabel} · Balance sheet ratios always cumulative</div>
+            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 3 }}>Ratios for {periodLabel} · Formal balance-sheet ratios unavailable until reconciled</div>
           </div>
         </div>
 
@@ -4151,19 +4192,19 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
           {RATIO_CARDS.map((m) => {
             const val = m.value;
             const isGood = val !== null && !isNaN(val) && m.good(val);
-            const na = val === null || isNaN(val);
+            const na = val === null || !Number.isFinite(val);
             const statusColor = na ? "rgba(255,255,255,0.45)" : isGood ? "#34d399" : "#f87171";
             return (
               <div key={m.label} style={{ background: "#0c1420", border: `1px solid ${statusColor}33`, borderRadius: 8, padding: 16, position: "relative" }}>
                 {m.cumulative && (
-                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "rgba(255,255,255,0.45)", background: "#1e2d3e", padding: "1px 5px", borderRadius: 2 }}>ALL-TIME</div>
+                  <div style={{ position: "absolute", top: 8, right: 8, fontSize: 9, color: "rgba(255,255,255,0.45)", background: "#1e2d3e", padding: "1px 5px", borderRadius: 2 }}>Unverified</div>
                 )}
                 <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5 }}>{m.label}</div>
                 <div style={{ fontSize: 22, fontWeight: 700, color: statusColor, marginBottom: 4 }}>
                   {na ? "—" : fmtVal(val, m.unit)}
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>Ideal: {m.ideal}</span>
+                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.45)" }}>Management target: {m.ideal}</span>
                   {!na && (
                     <span style={{ fontSize: 10, background: statusColor + "22", color: statusColor, padding: "1px 6px", borderRadius: 3, fontWeight: 600 }}>
                       {isGood ? "✓ Good" : "⚠ Review"}
@@ -4280,7 +4321,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 
           {/* Revenue vs Cost bars */}
           <div style={{ marginTop: 24 }}>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Net Revenue vs Costs (Rp)</div>
+            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Invoiced Revenue vs Costs (Rp)</div>
             <ResponsiveContainer width="100%" height={200}>
               <BarChart data={timeSeries} margin={{ top: 0, right: 20, bottom: 0, left: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e2d3e" />
@@ -4289,7 +4330,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
                 <Tooltip
                   formatter={(v, name, props) => {
                     const row = props?.payload || {};
-                    if (name === "Net Revenue" && row.revenue > 0) {
+                    if (name === "Invoiced Revenue" && row.revenue > 0) {
                       const gm = ((row.grossProfit / row.revenue) * 100).toFixed(1);
                       return [`${fmt(v)} (Gross Margin: ${gm}%)`, name];
                     }
@@ -4298,7 +4339,7 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
                   contentStyle={{ background: "#0d1e30", border: "1px solid rgba(255,255,255,0.08)", fontSize: 11 }}
                 />
                 <Legend wrapperStyle={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }} />
-                <Bar dataKey="revenue"      name="Net Revenue"  fill="#34d399" radius={[3,3,0,0]} />
+                <Bar dataKey="revenue"      name="Invoiced Revenue"  fill="#34d399" radius={[3,3,0,0]} />
                 <Bar dataKey="grossProfit"  name="Gross Profit" fill="#60a5fa" radius={[3,3,0,0]} />
                 <Bar dataKey="cogs"         name="Trip Costs"   fill="#f87171" radius={[3,3,0,0]} />
                 <Bar dataKey="truckOps"     name="Truck Ops"    fill="#f59e0b" radius={[3,3,0,0]} />
@@ -4317,46 +4358,18 @@ function BusinessMetrics({ trips, expenses, kas, loans, loanPayments, assets, ca
 function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, grossProfit, netProfit, totalRevenue, totalExpenses, truckOpsExpenses, overheadExpenses, tripCosts, totalCapitalInjected, totalLoansReceived, totalLoanPrincipalRemaining, totalLoanPaymentsMade, totalAssetsValue }) {
   const isMobile = useIsMobile();
   // ── Date range state ───────────────────────────────────────────────────────
-  const todayDate = new Date();
-  const firstDayThisMonth = new Date(todayDate.getFullYear(), todayDate.getMonth(), 1).toISOString().slice(0, 10);
-  const lastDayThisMonth = new Date(todayDate.getFullYear(), todayDate.getMonth() + 1, 0).toISOString().slice(0, 10);
-
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [preset, setPreset] = useState("all");
-
   const applyPreset = (key) => {
     setPreset(key);
-    const now = new Date();
-    let from = "", to = "";
-    if (key === "all") { from = ""; to = ""; }
-    else if (key === "thisMonth") {
-      from = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
-    }
-    else if (key === "lastMonth") {
-      from = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().slice(0, 10);
-    }
-    else if (key === "thisQuarter") {
-      const q = Math.floor(now.getMonth() / 3);
-      from = new Date(now.getFullYear(), q * 3, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), q * 3 + 3, 0).toISOString().slice(0, 10);
-    }
-    else if (key === "ytd") {
-      from = new Date(now.getFullYear(), 0, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear(), 11, 31).toISOString().slice(0, 10);
-    }
-    else if (key === "lastYear") {
-      from = new Date(now.getFullYear() - 1, 0, 1).toISOString().slice(0, 10);
-      to = new Date(now.getFullYear() - 1, 11, 31).toISOString().slice(0, 10);
-    }
-    setDateFrom(from);
-    setDateTo(to);
+    if (key === "custom") return;
+    const { from, to } = reportPeriodBounds(key);
+    setDateFrom(from); setDateTo(to);
   };
 
   const inRange = (dateStr) => {
-    if (!dateStr) return true;
+    if (!dateStr) return !dateFrom && !dateTo;
     if (dateFrom && dateStr < dateFrom) return false;
     if (dateTo && dateStr > dateTo) return false;
     return true;
@@ -4373,7 +4386,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   // ── Filtered aggregates ────────────────────────────────────────────────────
   const fTotalRevenue = fTrips.reduce((s, t) => s + t.jual, 0);
   const fTripCosts = fTrips.reduce((s, t) => s + t.total, 0);
-  const fGrossProfit = fTrips.reduce((s, t) => s + t.profit, 0);
+  const fGrossProfit = fTotalRevenue - fTripCosts;
   const fTruckOpsExpenses = fExpenses.filter((e) => (e.expenseType || "truck") === "truck").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const fOverheadExpenses = fExpenses.filter((e) => e.expenseType === "overhead").reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const fTotalExpenses = fTruckOpsExpenses + fOverheadExpenses;
@@ -4385,6 +4398,11 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
   const fKasIn = fKas.filter((k) => k.type === "in").reduce((s, k) => s + (Number(k.amount) || 0), 0);
   const fKasOut = fKas.filter((k) => k.type === "out").reduce((s, k) => s + (Number(k.amount) || 0), 0);
   const fKasBalance = fKasIn - fKasOut;
+  const cashSummary = recordedCashSummary(kas, dateFrom, dateTo);
+  const asOf = dateTo || today();
+  const position = recordedPosition(assets, capital, loans, loanPayments, kas, asOf);
+  const managementNote = "Management figures only; depreciation, accruals, tax, prepayments and interest are not independently reconciled.";
+  const unclassified = fExpenses.filter(e => !["truck","overhead","driver"].includes(e.expenseType || "truck"));
 
   const fTruckExpByCategory = {};
   for (const e of fExpenses.filter((x) => (x.expenseType || "truck") === "truck")) fTruckExpByCategory[e.category] = (fTruckExpByCategory[e.category] || 0) + (Number(e.amount) || 0);
@@ -4400,6 +4418,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     return [
       ["Kin Kin Trukindo, Ltd. — PROFIT & LOSS STATEMENT"],
       ["Period:", periodLabel],
+      ["Basis:", managementNote],
       ["Generated:", new Date().toLocaleDateString("en-US")],
       [],
       ["", "", "AMOUNT (IDR)"],
@@ -4419,14 +4438,14 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       ...Object.entries(fTruckExpByCategory).map(([cat, amt]) => [`  ${cat}`, "", amt]),
       ["TOTAL TRUCK OPS EXPENSES", "", fTruckOpsExpenses],
       [],
-      ["OPERATING PROFIT", "", operatingProfit],
+      ["Fleet Operating Profit", "", operatingProfit],
       [],
       ["OVERHEAD EXPENSES (SG&A)", "", ""],
       ...Object.entries(fOverheadExpByCategory).map(([cat, amt]) => [`  ${cat}`, "", amt]),
       ["TOTAL OVERHEAD EXPENSES", "", fOverheadExpenses],
       [],
-      ["NET PROFIT / (LOSS)", "", fNetProfit],
-      ["Net Margin %", "", fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"],
+      ["Recorded Profit / (Loss)", "", fNetProfit],
+      ["Recorded Margin %", "", fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"],
     ];
   };
 
@@ -4435,6 +4454,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     return [
       ["Kin Kin Trukindo, Ltd. — INCOME STATEMENT"],
       ["Period:", periodLabel],
+      ["Basis:", managementNote],
       ["Generated:", new Date().toLocaleDateString("en-US")],
       [],
       ["REVENUE DETAIL (from Trips)", "", "", "", ""],
@@ -4447,81 +4467,40 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
       ["Less: Cost of Services", "", "", "", -fTripCosts],
       ["Gross Profit", "", "", "", fGrossProfit],
       ["Less: Truck Operating Expenses", "", "", "", -fTruckOpsExpenses],
-      ["Operating Profit", "", "", "", operatingProfit],
+      ["Fleet Operating Profit", "", "", "", operatingProfit],
       ["Less: Overhead Expenses", "", "", "", -fOverheadExpenses],
-      ["Net Profit", "", "", "", fNetProfit],
+      ["Recorded Profit", "", "", "", fNetProfit],
     ];
   };
 
-  const buildCashFlow = () => {
-    const netOperating = fTotalRevenue - fTripCosts - fTruckOpsExpenses - fOverheadExpenses;
-    const netInvesting = -fAssetsValue;
-    const netFinancing = fCapitalInjected + fLoansReceived - fLoanPaymentsMade;
-    return [
-      ["Kin Kin Trukindo, Ltd. — CASH FLOW STATEMENT (GAAP)"],
-      ["Period:", periodLabel],
-      ["Generated:", new Date().toLocaleDateString("en-US")],
-      [],
-      ["", "", "AMOUNT (IDR)"],
-      ["CASH FLOWS FROM OPERATING ACTIVITIES", "", ""],
-      ["  Cash received from customers", "", fTotalRevenue],
-      ["  Cash paid for trip costs", "", -fTripCosts],
-      ["  Cash paid for truck operating expenses", "", -fTruckOpsExpenses],
-      ["  Cash paid for overhead (SG&A)", "", -fOverheadExpenses],
-      ["NET CASH FROM OPERATIONS", "", netOperating],
-      [],
-      ["CASH FLOWS FROM INVESTING ACTIVITIES", "", ""],
-      ["  Purchase of trucks / equipment", "", -fAssetsValue],
-      ["NET CASH FROM INVESTING", "", netInvesting],
-      [],
-      ["CASH FLOWS FROM FINANCING ACTIVITIES", "", ""],
-      ["  Owner capital injection", "", fCapitalInjected],
-      ["  Loans received", "", fLoansReceived],
-      ["  Loan repayments (installments)", "", -fLoanPaymentsMade],
-      ["NET CASH FROM FINANCING", "", netFinancing],
-      [],
-      ["NET CHANGE IN CASH", "", netOperating + netInvesting + netFinancing],
-    ];
-  };
+  const buildCashFlow = () => [
+    ["Kin Kin Trukindo, Ltd. — RECORDED CASH MOVEMENTS"],
+    ["Period:", periodLabel],
+    ["Basis:", "Main cash ledger only; not a classified statutory cash flow statement. Internal transfers may be included. No inferred customer collections."],
+    ["Excluded invalid/undated cash rows:", cashSummary.excluded],
+    ["Opening recorded cash", "", cashSummary.opening],
+    ["Recorded cash inflows", "", cashSummary.inflows],
+    ["Recorded cash outflows", "", -cashSummary.outflows],
+    ["Net recorded movement", "", cashSummary.net],
+    ["Closing recorded cash", "", cashSummary.closing],
+    [],
+    ["DATE","DESCRIPTION","TYPE","AMOUNT (IDR)"],
+    ...fKas.map(k => [k.date,k.description,k.type,k.amount]),
+  ];
 
-  const buildBalanceSheet = () => {
-    // Simplified balance sheet
-    const totalAssetsAcrossAll = totalAssetsValue; // use ALL assets (B/S is cumulative)
-    const netCashAcrossAll = kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0);
-    const allCapital = capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0);
-    const allLoanPrincipalRemaining = loans.reduce((s, l) => {
-      const paid = loanPayments.filter((p) => p.loanId === l.id).reduce((sum, p) => sum + p.amount, 0);
-      return s + Math.max(0, l.principal - paid);
-    }, 0);
-    const totalAssetsBS = totalAssetsAcrossAll + netCashAcrossAll;
-    const retainedEarnings = totalAssetsBS - allCapital - allLoanPrincipalRemaining;
-
-    return [
-      ["Kin Kin Trukindo, Ltd. — BALANCE SHEET"],
-      ["As of:", dateTo || new Date().toISOString().slice(0, 10)],
-      ["Generated:", new Date().toLocaleDateString("en-US")],
-      ["Note: Balance Sheet shows cumulative position — date range applies to retained earnings calc"],
-      [],
-      ["", "", "AMOUNT (IDR)"],
-      ["ASSETS", "", ""],
-      ["  Current Assets", "", ""],
-      ["    Cash & Cash Equivalents", "", netCashAcrossAll],
-      ["  Fixed Assets", "", ""],
-      ["    Trucks & Equipment", "", totalAssetsAcrossAll],
-      ["TOTAL ASSETS", "", totalAssetsBS],
-      [],
-      ["LIABILITIES", "", ""],
-      ["  Long-term Loans (Principal Remaining)", "", allLoanPrincipalRemaining],
-      ["TOTAL LIABILITIES", "", allLoanPrincipalRemaining],
-      [],
-      ["EQUITY", "", ""],
-      ["  Owner Capital (Total Injected)", "", allCapital],
-      ["  Retained Earnings (Derived)", "", retainedEarnings],
-      ["TOTAL EQUITY", "", allCapital + retainedEarnings],
-      [],
-      ["TOTAL LIABILITIES + EQUITY", "", allLoanPrincipalRemaining + allCapital + retainedEarnings],
-    ];
-  };
+  const buildBalanceSheet = () => [
+    ["Kin Kin Trukindo, Ltd. — RECORDED FINANCIAL POSITION (PROVISIONAL)"],
+    ["As of:", asOf],
+    ["Basis:", "Recorded main cash and historical purchase cost only; not a complete balance sheet. Undated entries excluded from position."],
+    ["Cash ledger balance", "", position.cash],
+    ["Fleet historical purchase cost", "", position.fleetCost],
+    ["Recorded owner capital", "", position.ownerCapital],
+    ["Recorded original loan amounts (unverified)", "", position.loanRecorded],
+    ["Recorded loan installments (principal and interest not split)", "", position.loanInstallments],
+    ["Outstanding principal", "", "Unavailable — lender reconciliation required"],
+    ["Total assets, liabilities, equity and retained earnings", "", "Unavailable — complete reconciled accounts required"],
+    ["Current ratio and leverage ratios", "", "Unavailable"],
+  ];
 
   const buildTripLog = () => [
     ["Kin Kin Trukindo, Ltd. — TRIP LOG"],
@@ -4538,11 +4517,13 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
     ["Period:", periodLabel],
     [],
     ["DATE", "TYPE", "CATEGORY", "DESCRIPTION", "TRUCK / VENDOR", "AMOUNT"],
-    ...fExpenses.map((e) => [e.date, e.expenseType === "overhead" ? "Overhead" : "Truck", e.category, e.description, e.expenseType === "overhead" ? (e.vendor || "") : (e.truck || ""), e.amount]),
+    ...fExpenses.map((e) => [e.date, e.expenseType === "driver" ? "Direct trip cost (mirror)" : e.expenseType === "overhead" ? "Overhead" : (e.expenseType || "truck") === "truck" ? "Truck" : "Unclassified", e.category, e.description, e.expenseType === "overhead" ? (e.vendor || "") : (e.truck || ""), e.amount]),
     [],
     ["SUBTOTAL — TRUCK OPS", "", "", "", "", fTruckOpsExpenses],
     ["SUBTOTAL — OVERHEAD", "", "", "", "", fOverheadExpenses],
-    ["TOTAL", "", "", "", "", fTotalExpenses],
+    ["SUBTOTAL — DIRECT TRIP COST MIRRORS (not added to P&L again)", "", "", "", "", fExpenses.filter(e => e.expenseType === "driver").reduce((n,e) => n+Number(e.amount || 0),0)],
+    ["TOTAL ALL EXPENSE LOG ROWS", "", "", "", "", fExpenses.reduce((n,e) => n+Number(e.amount || 0),0)],
+    ["TOTAL ADDITIONAL P&L EXPENSES", "", "", "", "", fTotalExpenses],
   ];
 
   // ── Preview + Download state ──────────────────────────────────────────────
@@ -4645,7 +4626,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
               <tbody>
                 {rows.map((row, i) => {
-                  if (isEmpty(row)) return <tr key={i}><td colSpan={6} style={{ padding: "5px 0" }}></td></tr>;
+                  if (isEmpty(row)) return <tr key={i}><td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "5px 0" }}></td></tr>;
 
                   const isHeader = isSectionHeader(row);
                   const isTotal = isTotalRow(row);
@@ -4654,20 +4635,20 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
                   if (isTitle) return (
                     <tr key={i}>
-                      <td colSpan={6} style={{ padding: "6px 8px 14px", fontFamily: "'Montserrat', sans-serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
+                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "6px 8px 14px", fontFamily: "'Montserrat', sans-serif", fontSize: 15, color, fontWeight: 700 }}>{row[0]}</td>
                     </tr>
                   );
 
                   if (isHeader) return (
                     <tr key={i}>
-                      <td colSpan={6} style={{ padding: "14px 8px 4px", fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                      <td colSpan={Math.max(5, ...rows.map(r => r.length))} style={{ padding: "14px 8px 4px", fontSize: 11, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
                         {row[0]}
                       </td>
                     </tr>
                   );
 
                   // Normal data row — up to 5 columns
-                  const cells = Array.from({ length: 5 }, (_, j) => row[j] ?? "");
+                  const cells = Array.from({ length: Math.max(5, ...rows.map(r => r.length)) }, (_, j) => row[j] ?? "");
                   const hasAmount = cells.some((c, j) => j > 0 && typeof c === "number");
                   const lastNumIdx = cells.map((c) => typeof c === "number").lastIndexOf(true);
 
@@ -4729,6 +4710,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
         <h2 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 20, color: "#e2e8f0", letterSpacing: 0.3, fontWeight: 700 }}>FINANCIAL REPORTS</h2>
       </div>
 
+      <p style={{ fontSize: 13, marginBottom: 16 }}>{managementNote} {unclassified.length > 0 && <strong>{unclassified.length} unclassified expense rows excluded from the management P&L.</strong>}</p>
       {/* Date Range Picker */}
       <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 20, marginBottom: 24 }}>
         <div style={{ fontSize: 12, color: "#c8a86b", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Report Period</div>
@@ -4781,15 +4763,15 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(fGrossProfit)}</div>
         </div>
         <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>OPERATING PROFIT</div>
+          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Fleet Operating Profit</div>
           <div style={{ fontSize: 15, color: "#60a5fa" }}>{fmt(operatingProfit)}</div>
         </div>
         <div style={{ background: "#162030", border: "1px solid rgba(200,168,107,0.3)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>NET PROFIT</div>
+          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Recorded Profit</div>
           <div style={{ fontSize: 15, color: fNetProfit >= 0 ? "#34d399" : "#f87171", fontWeight: 600 }}>{fmt(fNetProfit)}</div>
         </div>
         <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 14 }}>
-          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>NET MARGIN</div>
+          <div style={{ fontSize: 10, color: "rgba(255,255,255,0.45)", marginBottom: 4 }}>Recorded Margin</div>
           <div style={{ fontSize: 15, color: "#c8a86b" }}>{fTotalRevenue > 0 ? `${((fNetProfit / fTotalRevenue) * 100).toFixed(1)}%` : "—"}</div>
         </div>
       </div>
@@ -4797,8 +4779,8 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
 
       {/* ── BUSINESS METRICS ────────────────────────────────────────────────── */}
       <BusinessMetrics
-        trips={trips}
-        expenses={expenses}
+        trips={fTrips}
+        expenses={fExpenses}
         kas={kas}
         loans={loans}
         loanPayments={loanPayments}
@@ -4822,7 +4804,7 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div>
             <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 14, color: "#c8a86b", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>Downloadable Reports</h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>All reports use the date range above</div>
+            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>Period reports use the selected dates; financial position uses the end date.</div>
           </div>
           <button onClick={downloadAll} style={{ background: "#c8a86b", color: "#0c1420", border: "none", padding: "10px 20px", borderRadius: 4, fontWeight: 700, fontSize: 12 }}>
             Download All as One File
@@ -4830,10 +4812,10 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
-          <ReportCard title="Profit & Loss" description="GAAP-structured P&L with revenue, COGS, expenses, net profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
+          <ReportCard title="Profit & Loss" description="Management P&L; recorded revenue and costs, not statutory profit" buildFn={buildPL} downloadFn={() => downloadSingle("Profit_Loss", buildPL, "P&L")} />
           <ReportCard title="Income Statement" description="Revenue detail from trips + summary income breakdown" buildFn={buildIncomeStatement} downloadFn={() => downloadSingle("Income_Statement", buildIncomeStatement, "Income Statement")} />
-          <ReportCard title="Cash Flow Statement" description="Operating, Investing & Financing activities" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
-          <ReportCard title="Balance Sheet" description="Assets, liabilities & equity snapshot" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
+          <ReportCard title="Cash Flow Statement" description="Actual main cash ledger movements; classification pending" buildFn={buildCashFlow} downloadFn={() => downloadSingle("Cash_Flow", buildCashFlow, "Cash Flow")} />
+          <ReportCard title="Balance Sheet" description="Recorded position as of report end; reconciliation required" buildFn={buildBalanceSheet} downloadFn={() => downloadSingle("Balance_Sheet", buildBalanceSheet, "Balance Sheet")} />
           <ReportCard title="Trip Log" description="Detailed trip-by-trip breakdown with all costs and invoice amounts" buildFn={buildTripLog} downloadFn={() => downloadSingle("Trip_Log", buildTripLog, "Trip Log")} />
           <ReportCard title="Expense Log" description="All truck & overhead expenses itemized by category" buildFn={buildExpenseLog} downloadFn={() => downloadSingle("Expense_Log", buildExpenseLog, "Expense Log")} />
         </div>
@@ -4850,28 +4832,26 @@ function Reports({ trips, expenses, kas, capital, loans, assets, loanPayments, g
           </div>
           <Section title="Truck Operating Expenses" rows={Object.entries(fTruckExpByCategory).length ? Object.entries(fTruckExpByCategory) : [["No truck expenses", 0]]} total={fTruckOpsExpenses} totalLabel="TOTAL TRUCK OPS" color="#c8a86b" />
           <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 15, fontWeight: 700, color: "#60a5fa", borderTop: "1px solid rgba(255,255,255,0.12)", marginTop: 8 }}>
-            <span>OPERATING PROFIT</span><span>{fmt(operatingProfit)}</span>
+            <span>Fleet Operating Profit</span><span>{fmt(operatingProfit)}</span>
           </div>
           <Section title="Overhead (SG&A)" rows={Object.entries(fOverheadExpByCategory).length ? Object.entries(fOverheadExpByCategory) : [["No overhead", 0]]} total={fOverheadExpenses} totalLabel="TOTAL OVERHEAD" color="rgba(255,255,255,0.45)" />
           <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", fontSize: 16, fontWeight: 700, color: fNetProfit >= 0 ? "#34d399" : "#f87171", borderTop: "2px solid rgba(200,168,107,0.35)", marginTop: 8 }}>
-            <span>NET PROFIT / (LOSS)</span><span>{fmt(fNetProfit)}</span>
+            <span>Recorded Profit / (Loss)</span><span>{fmt(fNetProfit)}</span>
           </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>CASH FLOW PREVIEW</h3>
-            <Section title="Operating Activities" rows={[["Revenue collected", fTotalRevenue], ["Trip costs paid", -fTripCosts], ["Truck ops paid", -fTruckOpsExpenses], ["Overhead paid", -fOverheadExpenses]]} total={fTotalRevenue - fTripCosts - fTruckOpsExpenses - fOverheadExpenses} totalLabel="NET OPERATING" color="#60a5fa" />
-            <Section title="Investing Activities" rows={[["Asset purchases", -fAssetsValue]]} total={-fAssetsValue} totalLabel="NET INVESTING" color="#c8a86b" />
-            <Section title="Financing Activities" rows={[["Capital injection", fCapitalInjected], ["Loans received", fLoansReceived], ["Loan repayments", -fLoanPaymentsMade]]} total={fCapitalInjected + fLoansReceived - fLoanPaymentsMade} totalLabel="NET FINANCING" color="#ec4899" />
+            <h3>Recorded Cash Movements</h3>
+            <p style={{ fontSize: 12, margin: "8px 0" }}>Main cash ledger only; internal transfers may be included. Not a classified cash flow statement.</p>
+            <Section title="Cash Ledger" rows={[["Opening Recorded Cash", cashSummary.opening], ["Inflows", cashSummary.inflows], ["Outflows", -cashSummary.outflows], ["Net Movement", cashSummary.net]]} total={cashSummary.closing} totalLabel="Closing Recorded Cash" />
+            {cashSummary.excluded > 0 && <p role="alert">{cashSummary.excluded} invalid or undated cash entries excluded.</p>}
           </div>
-
           <div style={{ background: "#162030", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 24 }}>
-            <h3 style={{ fontFamily: "'Montserrat', sans-serif", fontSize: 16, color: "#c8a86b", letterSpacing: 0.3, fontWeight: 700, marginBottom: 18 }}>BALANCE SHEET SNAPSHOT</h3>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginBottom: 10 }}>Cumulative position (not period-filtered)</div>
-            <Section title="Assets" rows={[["Cash", kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0)], ["Trucks & Equipment", totalAssetsValue]]} total={totalAssetsValue + kas.reduce((s, k) => s + (k.type === "in" ? k.amount : -k.amount), 0)} totalLabel="TOTAL ASSETS" color="#34d399" />
-            <Section title="Liabilities" rows={[["Loans Outstanding", totalLoanPrincipalRemaining]]} total={totalLoanPrincipalRemaining} totalLabel="TOTAL LIABILITIES" color="#f87171" />
-            <Section title="Equity" rows={[["Owner Capital", capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0)]]} total={capital.filter((c) => c.type === "capital").reduce((s, c) => s + (Number(c.amount) || 0), 0)} totalLabel="TOTAL EQUITY" color="#60a5fa" />
+            <h3>Recorded Financial Position</h3>
+            <p style={{ fontSize: 12, margin: "8px 0" }}>As of {asOf} · provisional, not a complete balance sheet.</p>
+            {[["Main Cash",position.cash],["Fleet Purchase Cost",position.fleetCost],["Recorded Owner Capital",position.ownerCapital],["Original Recorded Loan Amounts",position.loanRecorded],["Recorded Installments",position.loanInstallments]].map(([label,amount]) => <div key={label} style={{display:"flex",justifyContent:"space-between",gap:12,padding:"8px 0",borderBottom:"1px solid rgba(255,255,255,0.08)"}}><span>{label}</span><strong>{fmt(amount)}</strong></div>)}
+            <p style={{ fontSize: 12, marginTop: 12 }}>Outstanding principal, net assets, retained earnings and equity are unavailable until loan, asset and accrual records are reconciled.</p>
           </div>
         </div>
       </div>
