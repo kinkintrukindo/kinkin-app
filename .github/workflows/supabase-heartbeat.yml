@@ -1,0 +1,29 @@
+name: Supabase heartbeat
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+    steps:
+      - name: Check database connectivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$SUPABASE_URL" || -z "$SUPABASE_KEY" ]]; then
+            echo "::error::Configure SUPABASE_URL and SUPABASE_ANON_KEY in repository Actions secrets."
+            exit 1
+          fi
+          curl --fail --silent --show-error --output /dev/null \
+            --connect-timeout 10 --max-time 25 --retry 2 \
+            --header "apikey: $SUPABASE_KEY" \
+            --header 'Content-Type: application/json' \
+            --data '{"p_container":"HEALTHCHECK000000"}' \
+            "${SUPABASE_URL%/}/rest/v1/rpc/kinkin_lookup_container"
+          echo "Supabase database health check succeeded."
